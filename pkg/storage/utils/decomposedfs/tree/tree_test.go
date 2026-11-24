@@ -19,12 +19,14 @@
 package tree_test
 
 import (
+	"context"
 	"os"
 	"path"
 	"path/filepath"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/google/uuid"
+	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/lookup"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
@@ -41,11 +43,17 @@ var _ = Describe("Tree", func() {
 		env *helpers.TestEnv
 
 		t *tree.Tree
+
+		envConfig map[string]interface{}
 	)
+
+	BeforeEach(func() {
+		envConfig = nil
+	})
 
 	JustBeforeEach(func() {
 		var err error
-		env, err = helpers.NewTestEnv(nil)
+		env, err = helpers.NewTestEnv(envConfig)
 		Expect(err).ToNot(HaveOccurred())
 		t = env.Tree
 		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).Return(&provider.ResourcePermissions{
@@ -548,6 +556,89 @@ var _ = Describe("Tree", func() {
 			d, err := env.Tree.ListFolder(env.Ctx, parentNode)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(d).To(Not(BeNil()))
+		})
+	})
+
+	Describe("InitNewNode", func() {
+		// OCISDEV-1658: a failed create must not leave the node file and its metadata behind.
+		// The messagepack backend also creates a .mlock file and can create a .mpk file.
+		Context("with the messagepack metadata backend", func() {
+			var (
+				parentNode *node.Node
+				newNode    func() *node.Node
+			)
+
+			BeforeEach(func() {
+				envConfig = map[string]interface{}{
+					"metadata_backend": "messagepack",
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+			})
+
+			JustBeforeEach(func() {
+				var err error
+				parentNode, err = env.CreateTestDir("initnewnodecleanupdir", &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "/initnewnodecleanupdir",
+				})
+				Expect(err).ToNot(HaveOccurred())
+
+				newNode = func() *node.Node {
+					nn := node.New(parentNode.SpaceID, uuid.New().String(), parentNode.ID, "newfile", 0, "", provider.ResourceType_RESOURCE_TYPE_FILE, nil, env.Lookup)
+					nn.SpaceRoot = parentNode.SpaceRoot
+					return nn
+				}
+			})
+
+			expectNoFilesOf := func(nn *node.Node) {
+				leftovers, err := filepath.Glob(nn.InternalPath() + "*")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(leftovers).To(BeEmpty())
+			}
+
+			Context("when another upload took the name", func() {
+				It("removes its own node files and keeps the link of the other upload", func() {
+					winner := newNode()
+					unlock, err := t.InitNewNode(env.Ctx, winner, 0)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(unlock()).To(Succeed())
+
+					loser := newNode()
+					_, err = t.InitNewNode(env.Ctx, loser, 0)
+					Expect(err).To(BeAssignableToTypeOf(errtypes.AlreadyExists("")))
+
+					expectNoFilesOf(loser)
+					Expect(winner.InternalPath()).To(BeAnExistingFile())
+					target, err := os.Readlink(filepath.Join(winner.ParentPath(), winner.Name))
+					Expect(err).ToNot(HaveOccurred())
+					Expect(target).To(HaveSuffix(lookup.Pathify(winner.ID, 4, 2)))
+				})
+			})
+
+			Context("when the quota is exceeded", func() {
+				var originalCheckQuota = node.CheckQuota
+
+				BeforeEach(func() {
+					node.CheckQuota = func(context.Context, *node.Node, bool, uint64, uint64) (bool, error) {
+						return false, errtypes.InsufficientStorage("quota exceeded")
+					}
+				})
+				AfterEach(func() {
+					node.CheckQuota = originalCheckQuota
+				})
+
+				It("removes its node files and links nothing", func() {
+					nn := newNode()
+
+					_, err := t.InitNewNode(env.Ctx, nn, 1)
+					Expect(err).To(BeAssignableToTypeOf(errtypes.InsufficientStorage("")))
+
+					expectNoFilesOf(nn)
+					_, err = os.Lstat(filepath.Join(nn.ParentPath(), nn.Name))
+					Expect(os.IsNotExist(err)).To(BeTrue())
+				})
+			})
 		})
 	})
 })
