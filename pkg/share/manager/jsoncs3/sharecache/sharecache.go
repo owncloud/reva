@@ -80,7 +80,7 @@ func (c *Cache) lockUser(ctx context.Context, userID string) (func(), error) {
 // lockUserTraced waits for the lock of the user or group. A "Grab lock" span,
 // a child of the span in ctx, shows the wait. The caller keeps its own
 // context, so the work after the wait is not a child of the lock span.
-func (c *Cache) lockUserTraced(ctx context.Context, userID string) (func(), error) {
+func lockUserTraced(ctx context.Context, c *Cache, userID string) (func(), error) {
 	// A lock span is only useful under a recorded parent span. With tracing
 	// off, the parent is never recorded, so do not pay for the span.
 	if !trace.SpanFromContext(ctx).IsRecording() {
@@ -124,7 +124,7 @@ func (c *Cache) Add(ctx context.Context, userid, shareID string) error {
 	ctx, span := appctx.GetTracerProvider(ctx).Tracer(tracerName).Start(ctx, "Add")
 	defer span.End()
 	span.SetAttributes(attribute.String("cs3.userid", userid), attribute.String("cs3.shareid", shareID))
-	unlock, err := c.lockUserTraced(ctx, userid)
+	unlock, err := lockUserTraced(ctx, c, userid)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func (c *Cache) RemoveMany(ctx context.Context, userid string, shareIDs []string
 	ctx, span := appctx.GetTracerProvider(ctx).Tracer(tracerName).Start(ctx, "Remove")
 	defer span.End()
 	span.SetAttributes(attribute.String("cs3.userid", userid), attribute.Int("cs3.sharecount", len(shareIDs)))
-	unlock, err := c.lockUserTraced(ctx, userid)
+	unlock, err := lockUserTraced(ctx, c, userid)
 	if err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func (c *Cache) List(ctx context.Context, userid string) (map[string]SpaceShareI
 	ctx, span := appctx.GetTracerProvider(ctx).Tracer(tracerName).Start(ctx, "List")
 	defer span.End()
 	span.SetAttributes(attribute.String("cs3.userid", userid))
-	unlock, err := c.lockUserTraced(ctx, userid)
+	unlock, err := lockUserTraced(ctx, c, userid)
 	if err != nil {
 		return nil, err
 	}
