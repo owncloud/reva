@@ -186,7 +186,17 @@ func TestDeadlineOfTheCallerReachesTheHTTPGet(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestDeadlineOfTheCallerReachesTheHTTPPut(t *testing.T) {
+func TestCancelOfTheCallerDoesNotStopTheUpload(t *testing.T) {
+	cs3, _ := newCallerContextRig(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := cs3.Upload(ctx, UploadRequest{Path: "/f", Content: []byte("{}")})
+
+	require.NoError(t, err)
+}
+
+func TestWriteTimeoutBoundsTheUpload(t *testing.T) {
 	release := make(chan struct{})
 	cs3, _ := newCallerContextRig(t, func(r *http.Request) {
 		select {
@@ -194,14 +204,12 @@ func TestDeadlineOfTheCallerReachesTheHTTPPut(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
-	// Cleanups run in reverse order. This one runs before the data server
-	// closes. A server does not see the end of a PUT request that it did not read.
+	// This cleanup runs before the data server closes.
 	t.Cleanup(func() { close(release) })
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	cs3.writeTimeout = 200 * time.Millisecond
 
 	err := returnsWithin(t, 10*time.Second, func() error {
-		_, err := cs3.Upload(ctx, UploadRequest{Path: "/f", Content: []byte("{}")})
+		_, err := cs3.Upload(context.Background(), UploadRequest{Path: "/f", Content: []byte("{}")})
 		return err
 	})
 
