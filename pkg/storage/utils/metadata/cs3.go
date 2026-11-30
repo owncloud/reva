@@ -34,12 +34,14 @@ import (
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	types "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
+	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/net"
 	"github.com/owncloud/reva/v2/pkg/appctx"
+	"github.com/owncloud/reva/v2/pkg/autoprop"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
@@ -57,6 +59,11 @@ func init() {
 // generous - its purpose is to turn a stalled gateway into an error instead of
 // a goroutine that waits for the lifetime of the process.
 const defaultAuthRPCTimeout = 10 * time.Second
+
+// defaultWriteTimeout bounds an Upload. An Upload ignores the cancel and the
+// deadline of the caller, so the write cannot stop halfway. This timeout stops
+// a stuck provider from holding the write forever.
+const defaultWriteTimeout = 60 * time.Second
 
 // dataGatewayMaxIdleConns is the number of idle connections that the data
 // gateway client keeps for each host. The default of Go is 2. The metadata
@@ -103,6 +110,7 @@ type CS3 struct {
 	serviceUser       *user.User
 	machineAuthAPIKey string
 	authRPCTimeout    time.Duration
+	writeTimeout      time.Duration
 
 	dataGatewayClient *http.Client
 }
@@ -113,6 +121,7 @@ func NewCS3(gwAddr, providerAddr string) (s *CS3) {
 		providerAddr:      providerAddr,
 		gatewayAddr:       gwAddr,
 		authRPCTimeout:    defaultAuthRPCTimeout,
+		writeTimeout:      defaultWriteTimeout,
 		dataGatewayClient: &http.Client{Transport: dataGatewayTransport},
 	}
 }
@@ -141,6 +150,9 @@ func (cs3 *CS3) Backend() string {
 
 // Init creates the metadata space
 func (cs3 *CS3) Init(ctx context.Context, spaceid string) (err error) {
+	ctx, cancelWrite := cs3.writeContext(ctx)
+	defer cancelWrite()
+
 	ctx, span := tracer.Start(ctx, "Init")
 	defer span.End()
 
@@ -217,6 +229,9 @@ func (cs3 *CS3) SimpleUpload(ctx context.Context, uploadpath string, content []b
 
 // Upload uploads a file to the metadata storage
 func (cs3 *CS3) Upload(ctx context.Context, req UploadRequest) (*UploadResponse, error) {
+	ctx, cancelWrite := cs3.writeContext(ctx)
+	defer cancelWrite()
+
 	ctx, span := tracer.Start(ctx, "Upload")
 	defer span.End()
 
@@ -289,7 +304,7 @@ func (cs3 *CS3) Upload(ctx context.Context, req UploadRequest) (*UploadResponse,
 
 	log.Debug().Str("path", req.Path).Str("endpoint", endpoint).Msg("cs3.Upload.initiate_done")
 
-	httpReq, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(req.Content))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(req.Content))
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +312,11 @@ func (cs3 *CS3) Upload(ctx context.Context, req UploadRequest) (*UploadResponse,
 		httpReq.Header.Add(net.HeaderIfNoneMatch, etag)
 	}
 
-	md, _ := metadata.FromOutgoingContext(ctx)
-	httpReq.Header.Add(ctxpkg.TokenHeader, md.Get(ctxpkg.TokenHeader)[0])
+	token, err := outgoingToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Add(ctxpkg.TokenHeader, token)
 	resp, err := cs3.dataGatewayClient.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -417,7 +435,7 @@ func (cs3 *CS3) Download(ctx context.Context, req DownloadRequest) (*DownloadRes
 		return nil, errors.New("metadata storage doesn't support the spaces download protocol")
 	}
 
-	hreq, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -426,8 +444,11 @@ func (cs3 *CS3) Download(ctx context.Context, req DownloadRequest) (*DownloadRes
 		hreq.Header.Add(net.HeaderIfNoneMatch, etag)
 	}
 
-	md, _ := metadata.FromOutgoingContext(ctx)
-	hreq.Header.Add(ctxpkg.TokenHeader, md.Get(ctxpkg.TokenHeader)[0])
+	token, err := outgoingToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Add(ctxpkg.TokenHeader, token)
 	resp, err := cs3.dataGatewayClient.Do(hreq)
 	if err != nil {
 		return nil, err
@@ -458,6 +479,9 @@ func (cs3 *CS3) Download(ctx context.Context, req DownloadRequest) (*DownloadRes
 
 // Delete deletes a path
 func (cs3 *CS3) Delete(ctx context.Context, path string) error {
+	ctx, cancelWrite := cs3.writeContext(ctx)
+	defer cancelWrite()
+
 	ctx, span := tracer.Start(ctx, "Delete")
 	defer span.End()
 
@@ -537,6 +561,9 @@ func (cs3 *CS3) ListDir(ctx context.Context, path string) ([]*provider.ResourceI
 
 // MakeDirIfNotExist will create a root node in the metadata storage. Requires an authenticated context.
 func (cs3 *CS3) MakeDirIfNotExist(ctx context.Context, folder string) error {
+	ctx, cancelWrite := cs3.writeContext(ctx)
+	defer cancelWrite()
+
 	ctx, span := tracer.Start(ctx, "MakeDirIfNotExist")
 	defer span.End()
 
@@ -599,6 +626,18 @@ func (cs3 *CS3) ResolveSymlink(ctx context.Context, name string) (string, error)
 	return string(b), err
 }
 
+// writeContext returns a context for a write operation. A write must not stop
+// halfway when the caller leaves. The callers update their cache before they
+// persist. So the context drops the cancel of the caller and has a timeout of
+// its own. The caller must call the returned cancel function.
+func (cs3 *CS3) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := cs3.writeTimeout
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
 func (cs3 *CS3) providerClient() (provider.ProviderAPIClient, error) {
 	return pool.GetStorageProviderServiceClient(cs3.providerAddr)
 }
@@ -607,14 +646,34 @@ func (cs3 *CS3) spacesClient() (provider.SpacesAPIClient, error) {
 	return pool.GetSpacesProviderServiceClient(cs3.providerAddr)
 }
 
+// outgoingToken returns the access token from the outgoing metadata of ctx.
+// It returns an error when the metadata has no token.
+func outgoingToken(ctx context.Context) (string, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	tokens := md.Get(ctxpkg.TokenHeader)
+	if len(tokens) == 0 {
+		return "", errtypes.PermissionDenied("cs3: no access token in the outgoing context")
+	}
+	return tokens[0], nil
+}
+
 func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 	if !cs3.useSystemUser {
 		return ctx, nil
 	}
 
-	// we need to start a new context to get rid of an existing x-access-token in the outgoing context
-	authCtx := context.Background()
-	authCtx, span := tracer.Start(authCtx, "getAuthContext", trace.WithLinks(trace.LinkFromContext(ctx)))
+	// The new context keeps the cancel, the deadline, the span and the values of
+	// the caller. Then the cancel and the deadline reach all calls of the
+	// operation. It starts with empty outgoing metadata and with an empty
+	// autoprop meta. So neither the x-access-token nor the autoprop values of
+	// the caller reach the storage.
+	authCtx := metadata.NewOutgoingContext(ctx, metadata.MD{})
+	authCtx = autoprop.SetMetaToContext(authCtx, autoprop.NewMeta())
+	authCtx = ctxpkg.ContextSetUser(authCtx, cs3.serviceUser)
+
+	// The span covers only the Authenticate call. The returned context does not
+	// hold it, so the next calls are children of the span of the caller.
+	spanCtx, span := tracer.Start(authCtx, "getAuthContext")
 	defer span.End()
 
 	selector, err := pool.GatewaySelector(cs3.gatewayAddr)
@@ -626,18 +685,15 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 		return nil, err
 	}
 
-	authCtx = ctxpkg.ContextSetUser(authCtx, cs3.serviceUser)
-
-	// The Authenticate call gets a context of its own: a gateway that is stuck
+	// The Authenticate call gets a timeout of its own: a gateway that is stuck
 	// on a downstream storage provider accepts the connection and then never
-	// answers, and there is nothing else that would ever end the wait. The
-	// deadline cannot live on authCtx, because the caller runs its own RPC on
-	// the context we return here.
+	// answers, and a caller may have no deadline. The timeout cannot live on
+	// authCtx, because the caller runs its own RPC on the context we return here.
 	timeout := cs3.authRPCTimeout
 	if timeout <= 0 {
 		timeout = defaultAuthRPCTimeout
 	}
-	rpcCtx, cancel := context.WithTimeout(authCtx, timeout)
+	rpcCtx, cancel := context.WithTimeout(spanCtx, timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -647,15 +703,21 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 		ClientSecret: cs3.machineAuthAPIKey,
 	})
 	if err != nil {
-		// this used to fail silently by never returning at all, so make sure
-		// an exhausted deadline is visible at production log level
-		appctx.GetLogger(ctx).Warn().Err(err).Str("gateway_addr", cs3.gatewayAddr).
+		// This call used to fail silently by never returning at all. So make sure
+		// an exhausted deadline is visible at production log level. Only a cancel
+		// of the caller is not a gateway fault. Log that case at debug level.
+		lvl := zerolog.WarnLevel
+		if errors.Is(ctx.Err(), context.Canceled) {
+			lvl = zerolog.DebugLevel
+		}
+		appctx.GetLogger(ctx).WithLevel(lvl).Err(err).Str("gateway_addr", cs3.gatewayAddr).
 			Dur("elapsed", time.Since(start)).Dur("timeout", timeout).Msg("cs3: machine authentication failed")
 		return nil, err
 	}
 	if authRes.GetStatus().GetCode() != rpc.Code_CODE_OK {
 		return nil, errtypes.NewErrtypeFromStatus(authRes.GetStatus())
 	}
+	authCtx = ctxpkg.ContextSetToken(authCtx, authRes.Token)
 	authCtx = metadata.AppendToOutgoingContext(authCtx, ctxpkg.TokenHeader, authRes.Token)
 	return authCtx, nil
 }
