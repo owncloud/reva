@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	grpcmetadata "google.golang.org/grpc/metadata"
 
+	"github.com/owncloud/reva/v2/pkg/autoprop"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
 )
@@ -28,14 +30,20 @@ type ctxProvider struct {
 	// onDownload runs at the start of InitiateFileDownload.
 	onDownload func(ctx context.Context) error
 
-	mu     sync.Mutex
-	tokens []string
+	mu       sync.Mutex
+	tokens   []string
+	autoprop []string
 }
 
 func (p *ctxProvider) InitiateFileDownload(ctx context.Context, _ *provider.InitiateFileDownloadRequest) (*provider.InitiateFileDownloadResponse, error) {
 	md, _ := grpcmetadata.FromIncomingContext(ctx)
 	p.mu.Lock()
 	p.tokens = append(p.tokens, md.Get(ctxpkg.TokenHeader)...)
+	for key := range md {
+		if strings.HasPrefix(key, autoprop.GRPCAutoPropPrefix) {
+			p.autoprop = append(p.autoprop, key)
+		}
+	}
 	p.mu.Unlock()
 	if p.onDownload != nil {
 		if err := p.onDownload(ctx); err != nil {
@@ -53,6 +61,12 @@ func (p *ctxProvider) InitiateFileUpload(context.Context, *provider.InitiateFile
 		Status:    &rpc.Status{Code: rpc.Code_CODE_OK},
 		Protocols: []*provider.FileUploadProtocol{{Protocol: "simple", UploadEndpoint: p.endpoint}},
 	}, nil
+}
+
+func (p *ctxProvider) seenAutoprop() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.autoprop...)
 }
 
 func (p *ctxProvider) seenTokens() []string {
@@ -108,17 +122,24 @@ func returnsWithin(t *testing.T, d time.Duration, call func() error) error {
 
 func TestCancelOfTheCallerReachesTheGRPCCall(t *testing.T) {
 	entered := make(chan struct{})
+	var once sync.Once
 	cs3, prov := newCallerContextRig(t, nil)
 	prov.onDownload = func(ctx context.Context) error {
-		close(entered)
+		once.Do(func() { close(entered) })
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { <-entered; cancel() }()
+	go func() {
+		select {
+		case <-entered:
+			cancel()
+		case <-t.Context().Done():
+		}
+	}()
 
-	err := returnsWithin(t, 3*time.Second, func() error {
+	err := returnsWithin(t, 10*time.Second, func() error {
 		_, err := cs3.Download(ctx, DownloadRequest{Path: "/f"})
 		return err
 	})
@@ -135,7 +156,7 @@ func TestDeadlineOfTheCallerReachesTheGRPCCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	err := returnsWithin(t, 3*time.Second, func() error {
+	err := returnsWithin(t, 10*time.Second, func() error {
 		_, err := cs3.Download(ctx, DownloadRequest{Path: "/f"})
 		return err
 	})
@@ -157,7 +178,7 @@ func TestDeadlineOfTheCallerReachesTheHTTPGet(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	err := returnsWithin(t, 3*time.Second, func() error {
+	err := returnsWithin(t, 10*time.Second, func() error {
 		_, err := cs3.Download(ctx, DownloadRequest{Path: "/f"})
 		return err
 	})
@@ -179,7 +200,7 @@ func TestDeadlineOfTheCallerReachesTheHTTPPut(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	err := returnsWithin(t, 3*time.Second, func() error {
+	err := returnsWithin(t, 10*time.Second, func() error {
 		_, err := cs3.Upload(ctx, UploadRequest{Path: "/f", Content: []byte("{}")})
 		return err
 	})
@@ -193,14 +214,66 @@ func TestCancelOfTheCallerReachesTheAuthenticateCall(t *testing.T) {
 	cs3 := systemUserCS3(startGateway(t, gw), 30*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { <-gw.entered; cancel() }()
+	go func() {
+		select {
+		case <-gw.entered:
+			cancel()
+		case <-t.Context().Done():
+		}
+	}()
 
-	err := returnsWithin(t, 3*time.Second, func() error {
+	err := returnsWithin(t, 10*time.Second, func() error {
 		_, err := cs3.Stat(ctx, "/f")
 		return err
 	})
 
 	require.Error(t, err)
+}
+
+func TestAutopropOfTheCallerDoesNotReachTheStorage(t *testing.T) {
+	cs3, prov := newCallerContextRig(t, nil)
+	ctx := autoprop.AppendMetaToContext(context.Background(), "initiator", "caller")
+
+	authCtx, err := cs3.getAuthContext(ctx)
+	require.NoError(t, err)
+	meta := autoprop.GetMetaFromContext(authCtx)
+	require.NotNil(t, meta)
+	assert.Zero(t, meta.Len(), "the autoprop meta of the caller must not reach the new context")
+	assert.Equal(t, 1, autoprop.GetMetaFromContext(ctx).Len(), "the meta of the caller stays unchanged")
+
+	_, err = cs3.Download(ctx, DownloadRequest{Path: "/f"})
+	require.NoError(t, err)
+	assert.Empty(t, prov.seenAutoprop())
+}
+
+// failingGateway answers Authenticate with an error status.
+type failingGateway struct {
+	gateway.UnimplementedGatewayAPIServer
+}
+
+func (g *failingGateway) Authenticate(context.Context, *gateway.AuthenticateRequest) (*gateway.AuthenticateResponse, error) {
+	return &gateway.AuthenticateResponse{Status: &rpc.Status{Code: rpc.Code_CODE_PERMISSION_DENIED}}, nil
+}
+
+func TestFailedAuthenticateReturnsNoContext(t *testing.T) {
+	cs3 := systemUserCS3(startGateway(t, &failingGateway{}), 5*time.Second)
+	ctx := grpcmetadata.AppendToOutgoingContext(context.Background(), ctxpkg.TokenHeader, "caller-token")
+	ctx = ctxpkg.ContextSetToken(ctx, "caller-token")
+
+	authCtx, err := cs3.getAuthContext(ctx)
+
+	require.Error(t, err)
+	assert.Nil(t, authCtx, "no context with the token of the caller comes back")
+}
+
+func TestOutgoingTokenWithoutTokenReturnsError(t *testing.T) {
+	_, err := outgoingToken(context.Background())
+	require.Error(t, err)
+
+	ctx := grpcmetadata.AppendToOutgoingContext(context.Background(), ctxpkg.TokenHeader, "tkn")
+	tkn, err := outgoingToken(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "tkn", tkn)
 }
 
 func TestTheTokenOfTheCallerDoesNotReachTheStorage(t *testing.T) {

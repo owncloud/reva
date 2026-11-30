@@ -40,6 +40,7 @@ import (
 
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/net"
 	"github.com/owncloud/reva/v2/pkg/appctx"
+	"github.com/owncloud/reva/v2/pkg/autoprop"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
@@ -297,8 +298,11 @@ func (cs3 *CS3) Upload(ctx context.Context, req UploadRequest) (*UploadResponse,
 		httpReq.Header.Add(net.HeaderIfNoneMatch, etag)
 	}
 
-	md, _ := metadata.FromOutgoingContext(ctx)
-	httpReq.Header.Add(ctxpkg.TokenHeader, md.Get(ctxpkg.TokenHeader)[0])
+	token, err := outgoingToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Add(ctxpkg.TokenHeader, token)
 	resp, err := cs3.dataGatewayClient.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -426,8 +430,11 @@ func (cs3 *CS3) Download(ctx context.Context, req DownloadRequest) (*DownloadRes
 		hreq.Header.Add(net.HeaderIfNoneMatch, etag)
 	}
 
-	md, _ := metadata.FromOutgoingContext(ctx)
-	hreq.Header.Add(ctxpkg.TokenHeader, md.Get(ctxpkg.TokenHeader)[0])
+	token, err := outgoingToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Add(ctxpkg.TokenHeader, token)
 	resp, err := cs3.dataGatewayClient.Do(hreq)
 	if err != nil {
 		return nil, err
@@ -607,6 +614,17 @@ func (cs3 *CS3) spacesClient() (provider.SpacesAPIClient, error) {
 	return pool.GetSpacesProviderServiceClient(cs3.providerAddr)
 }
 
+// outgoingToken returns the access token from the outgoing metadata of ctx.
+// It returns an error when the metadata has no token.
+func outgoingToken(ctx context.Context) (string, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	tokens := md.Get(ctxpkg.TokenHeader)
+	if len(tokens) == 0 {
+		return "", errtypes.PermissionDenied("cs3: no access token in the outgoing context")
+	}
+	return tokens[0], nil
+}
+
 func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 	if !cs3.useSystemUser {
 		return ctx, nil
@@ -614,9 +632,11 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 
 	// The new context keeps the cancel, the deadline, the span and the values of
 	// the caller. Then the cancel and the deadline reach all calls of the
-	// operation. It starts with empty outgoing metadata, so the x-access-token
-	// of the caller never reaches the storage.
+	// operation. It starts with empty outgoing metadata and with an empty
+	// autoprop meta. So neither the x-access-token nor the autoprop values of
+	// the caller reach the storage.
 	authCtx := metadata.NewOutgoingContext(ctx, metadata.MD{})
+	authCtx = autoprop.SetMetaToContext(authCtx, autoprop.NewMeta())
 	authCtx = ctxpkg.ContextSetUser(authCtx, cs3.serviceUser)
 
 	// The span covers only the Authenticate call. The returned context does not
@@ -653,7 +673,12 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 	if err != nil {
 		// this used to fail silently by never returning at all, so make sure
 		// an exhausted deadline is visible at production log level
-		appctx.GetLogger(ctx).Warn().Err(err).Str("gateway_addr", cs3.gatewayAddr).
+		// A cancel of the caller is not a gateway fault. Log it at debug level.
+		event := appctx.GetLogger(ctx).Warn()
+		if ctx.Err() != nil {
+			event = appctx.GetLogger(ctx).Debug()
+		}
+		event.Err(err).Str("gateway_addr", cs3.gatewayAddr).
 			Dur("elapsed", time.Since(start)).Dur("timeout", timeout).Msg("cs3: machine authentication failed")
 		return nil, err
 	}
