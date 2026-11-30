@@ -38,8 +38,9 @@ func ContextSetTracerProvider(ctx context.Context, p trace.TracerProvider) conte
 }
 
 // ContextGetTracerProvider returns the TracerProvider associated with the ctx.
-// If no TracerProvider is associated is associated, the global default TracerProvider
-// is returned
+// If no TracerProvider is associated, it returns a no-op TracerProvider.
+// Use ContextGetTracerProviderOrDefault to fall back to the global default
+// TracerProvider.
 func ContextGetTracerProvider(ctx context.Context) trace.TracerProvider {
 	if p, ok := ctx.Value(ctxKey{}).(trace.TracerProvider); ok {
 		return p
