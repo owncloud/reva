@@ -289,7 +289,7 @@ func (cs3 *CS3) Upload(ctx context.Context, req UploadRequest) (*UploadResponse,
 
 	log.Debug().Str("path", req.Path).Str("endpoint", endpoint).Msg("cs3.Upload.initiate_done")
 
-	httpReq, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(req.Content))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(req.Content))
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +417,7 @@ func (cs3 *CS3) Download(ctx context.Context, req DownloadRequest) (*DownloadRes
 		return nil, errors.New("metadata storage doesn't support the spaces download protocol")
 	}
 
-	hreq, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -612,9 +612,16 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 		return ctx, nil
 	}
 
-	// we need to start a new context to get rid of an existing x-access-token in the outgoing context
-	authCtx := context.Background()
-	authCtx, span := tracer.Start(authCtx, "getAuthContext", trace.WithLinks(trace.LinkFromContext(ctx)))
+	// The new context keeps the cancel, the deadline, the span and the values of
+	// the caller. Then the cancel and the deadline reach all calls of the
+	// operation. It starts with empty outgoing metadata, so the x-access-token
+	// of the caller never reaches the storage.
+	authCtx := metadata.NewOutgoingContext(ctx, metadata.MD{})
+	authCtx = ctxpkg.ContextSetUser(authCtx, cs3.serviceUser)
+
+	// The span covers only the Authenticate call. The returned context does not
+	// hold it, so the next calls are children of the span of the caller.
+	spanCtx, span := tracer.Start(authCtx, "getAuthContext")
 	defer span.End()
 
 	selector, err := pool.GatewaySelector(cs3.gatewayAddr)
@@ -626,18 +633,15 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 		return nil, err
 	}
 
-	authCtx = ctxpkg.ContextSetUser(authCtx, cs3.serviceUser)
-
-	// The Authenticate call gets a context of its own: a gateway that is stuck
+	// The Authenticate call gets a timeout of its own: a gateway that is stuck
 	// on a downstream storage provider accepts the connection and then never
-	// answers, and there is nothing else that would ever end the wait. The
-	// deadline cannot live on authCtx, because the caller runs its own RPC on
-	// the context we return here.
+	// answers, and a caller may have no deadline. The timeout cannot live on
+	// authCtx, because the caller runs its own RPC on the context we return here.
 	timeout := cs3.authRPCTimeout
 	if timeout <= 0 {
 		timeout = defaultAuthRPCTimeout
 	}
-	rpcCtx, cancel := context.WithTimeout(authCtx, timeout)
+	rpcCtx, cancel := context.WithTimeout(spanCtx, timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -656,6 +660,7 @@ func (cs3 *CS3) getAuthContext(ctx context.Context) (context.Context, error) {
 	if authRes.GetStatus().GetCode() != rpc.Code_CODE_OK {
 		return nil, errtypes.NewErrtypeFromStatus(authRes.GetStatus())
 	}
+	authCtx = ctxpkg.ContextSetToken(authCtx, authRes.Token)
 	authCtx = metadata.AppendToOutgoingContext(authCtx, ctxpkg.TokenHeader, authRes.Token)
 	return authCtx, nil
 }
