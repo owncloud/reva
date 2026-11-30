@@ -4,11 +4,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/google/renameio/v2"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/mtimesyncedcache"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/sync"
 	"github.com/pkg/errors"
 	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/shamaton/msgpack/v2"
@@ -19,44 +19,11 @@ type Index struct {
 	root  string
 	name  string
 	cache mtimesyncedcache.Cache[string, map[string]string]
-}
 
-// writeLock is the in-process lock of one index file. refs counts the writers that hold it or wait for it.
-type writeLock struct {
-	mu   sync.Mutex
-	refs int
-}
-
-var (
-	writeLocksMu sync.Mutex
-	writeLocks   = map[string]*writeLock{} // index path -> lock, only while a writer holds it or waits for it
-)
-
-// lockIndex serializes the writers of an index file within this process, so that at most one of them at a time
-// waits for the file lock: several flock requests of one client waiting for the same file can be very slow on some
-// shared filesystems (ceph-fuse). It returns the unlock function, which removes the entry again when no other
-// writer of this process holds it or waits for it.
-func lockIndex(indexPath string) (unlock func()) {
-	writeLocksMu.Lock()
-	l, ok := writeLocks[indexPath]
-	if !ok {
-		l = &writeLock{}
-		writeLocks[indexPath] = l
-	}
-	l.refs++
-	writeLocksMu.Unlock()
-
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-
-		writeLocksMu.Lock()
-		l.refs--
-		if l.refs == 0 {
-			delete(writeLocks, indexPath)
-		}
-		writeLocksMu.Unlock()
-	}
+	// writeLocks serializes the writers of an index file that use this Index, so that at most one of them at a time
+	// waits for the file lock: several flock requests of one client waiting for the same file can be very slow on
+	// some shared filesystems (ceph-fuse). The file lock excludes all other writers.
+	writeLocks sync.KeyedMutex
 }
 
 // New returns a new index instance
@@ -102,8 +69,8 @@ func (i *Index) Remove(index, key string) error {
 func (i *Index) updateIndex(index string, addLinks map[string]string, removeLinks []string) (err error) {
 	indexPath := filepath.Join(i.root, i.name, index+".mpk")
 
-	unlock := lockIndex(indexPath)
-	defer unlock()
+	i.writeLocks.Lock(indexPath)
+	defer i.writeLocks.Unlock(indexPath)
 
 	// acquire writelock on a separate lock file, like the node metadata does. The index itself is replaced
 	// atomically and never truncated and rewritten in place: on a shared filesystem (e.g. the CephFS kernel client)
