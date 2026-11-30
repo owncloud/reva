@@ -11,8 +11,9 @@ were missing from the space lists of their members and from the admin list.
 
 The index is now written to a temporary file in the same directory and renamed
 over the old one, under a separate lock file `<index>.mpk.mlock`, as the node
-metadata already does. Within one process only one writer per index waits for
-the file lock.
+metadata already does. Writers of an index that share a storage driver instance
+wait for each other first, so that only one of them at a time waits for the
+file lock.
 
 All instances that share a storage have to be updated at the same time: older
 versions lock the index file itself and do not exclude newer ones.
