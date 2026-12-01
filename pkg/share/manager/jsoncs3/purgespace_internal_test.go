@@ -35,6 +35,10 @@ import (
 	"github.com/owncloud/reva/v2/pkg/events"
 	helpers "github.com/owncloud/reva/v2/pkg/share/manager/jsoncs3/testhelpers"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/metadata"
+	rtrace "github.com/owncloud/reva/v2/pkg/trace"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	. "github.com/onsi/gomega"
 )
@@ -228,4 +232,24 @@ func TestSpaceDeletedEventWithAFailedGroupWriteIsCleanedOnTheFirstListing(t *tes
 	group, err = f.fresh(t).GroupReceivedCache.List(f.ctx, "group1")
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(group["storageid:spaceid"].IDs).To(BeEmpty())
+}
+
+// A SpaceDeleted event has no request. The spans of the purge must still reach
+// the default tracer provider.
+func TestSpaceDeletedEventRecordsTheSpansOfThePurge(t *testing.T) {
+	g := NewWithT(t)
+	rec := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	rtrace.SetDefaultTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+	f := newPurgeFixture(t)
+	f.deleteSpace(t)
+
+	names := map[string]bool{}
+	for _, s := range rec.Ended() {
+		names[s.Name()] = true
+	}
+	g.Expect(names).To(HaveKey("initialize"))
+	g.Expect(names).To(HaveKey("Grab lock"), "the spans of the caches must be recorded")
 }
