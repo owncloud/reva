@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/renameio/v2"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/mtimesyncedcache"
-	"github.com/owncloud/reva/v2/pkg/storage/utils/sync"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/keyedmutex"
 	"github.com/pkg/errors"
 	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/shamaton/msgpack/v2"
@@ -23,7 +23,7 @@ type Index struct {
 	// writeLocks serializes the writers of an index file that use this Index, so that at most one of them at a time
 	// waits for the file lock: several flock requests of one client waiting for the same file can be very slow on
 	// some shared filesystems (ceph-fuse). The file lock excludes all other writers.
-	writeLocks sync.KeyedMutex
+	writeLocks keyedmutex.KeyedMutex
 }
 
 // New returns a new index instance

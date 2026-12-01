@@ -3,6 +3,7 @@ package spaceidindex_test
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -105,61 +106,79 @@ func TestConcurrentWritersKeepAllEntries(t *testing.T) {
 	}
 }
 
-// TestIndexFileIsAlwaysComplete reads the index file without any lock while a writer updates it. The file has to
-// hold a complete index at any time, also in the middle of an update: readers do not wait for writers, so an index
-// that is empty or partial for a moment would make spaces disappear from the space lists.
-func TestIndexFileIsAlwaysComplete(t *testing.T) {
-	// setup
+// TestIndexFileIsReplacedNotChanged checks that an update replaces the index file instead of changing it in place,
+// so that a reader never sees an empty or partial index, at whatever moment it reads.
+//
+// Why checking before and after an update is enough: on Unix a path (directory entry) refers to a file (inode),
+// which holds the contents. Opening the path gives the reader a file descriptor for that one file, and the reader
+// keeps reading that file even if the path is changed afterwards. An update writes the new index into a temporary
+// file in the same directory and renames it over the index path. rename changes the path in one atomic step and
+// leaves the old file as it is; its contents are freed only when the last file descriptor for it is closed. So a
+// reader that opened the index before the rename reads the complete old index, and a reader that opens it after
+// the rename gets the complete new one.
+//
+// The test therefore keeps the index file open across an update and checks afterwards that the path refers to a
+// different file than before (os.SameFile compares device and inode on Unix) and that the file opened before still
+// holds the complete old index.
+//
+// This relies on an atomic rename(2) and holds on local file systems and CephFS; renameio, which writes the index,
+// notes that it does not hold for NFS with several clients. References:
+//   - POSIX rename: https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html
+//   - POSIX unlink (contents kept while the file is open): https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html
+//   - Linux rename(2): https://man7.org/linux/man-pages/man2/rename.2.html
+//   - renameio: https://pkg.go.dev/github.com/google/renameio/v2
+func TestIndexFileIsReplacedNotChanged(t *testing.T) {
+	// setup: an index with one entry, opened by a reader that has not read it yet
 	dir := t.TempDir()
 	idx := newIndex(t, dir)
 	if err := idx.Add("project", "first", "target"); err != nil {
 		t.Fatal(err)
 	}
 	indexPath := filepath.Join(dir, "by-type", "project.mpk")
-
-	// run: one goroutine adds entries, the test reads the file meanwhile and counts the incomplete reads
-	done := make(chan error, 1)
-	go func() {
-		var err error
-		for i := 0; i < 200 && err == nil; i++ {
-			err = idx.Add("project", fmt.Sprintf("entry-%d", i), "target")
-		}
-		done <- err
-	}()
-	reads, incomplete := 0, 0
-	for writing := true; writing; {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-			writing = false
-		default:
-		}
-		reads++
-		if !holdsEntry(indexPath, "first") {
-			incomplete++
-		}
-	}
-
-	// check
-	if incomplete > 0 {
-		t.Fatalf("expected every read to find a complete index, %d of %d reads found an empty or partial one", incomplete, reads)
-	}
-}
-
-// holdsEntry reads the index file directly, without a lock, and reports whether it can be parsed and holds key.
-func holdsEntry(indexPath, key string) bool {
-	b, err := os.ReadFile(indexPath)
+	before, err := os.Stat(indexPath)
 	if err != nil {
-		return false
+		t.Fatal(err)
 	}
-	links := map[string]string{}
-	if msgpack.Unmarshal(b, &links) != nil {
-		return false
+	reader, err := os.Open(indexPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, ok := links[key]
-	return ok
+	defer reader.Close()
+
+	// run: an update while the reader holds the file
+	if err := idx.Add("project", "second", "target"); err != nil {
+		t.Fatal(err)
+	}
+
+	// check 1: the path refers to a new file, so the update did not write into the file the reader holds
+	after, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Errorf("expected the update to replace the index file, it changed the file in place")
+	}
+
+	// check 2: the reader still reads the complete old index from the file it opened before the update
+	b, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := map[string]string{}
+	if err := msgpack.Unmarshal(b, &old); err != nil {
+		t.Errorf("expected the reader to read a complete index, it could not be parsed: %v", err)
+	} else if want := map[string]string{"first": "target"}; !maps.Equal(old, want) {
+		t.Errorf("expected the reader to read the old index %v, got %v", want, old)
+	}
+
+	// check 3: a reader that opens the index after the update gets the complete new index
+	links, err := newIndex(t, dir).Load("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"first": "target", "second": "target"}; !maps.Equal(links, want) {
+		t.Errorf("expected the new index %v after the update, got %v", want, links)
+	}
 }
 
 // TestIndexSurvivesKilledWriter kills a process with SIGKILL while it updates the index, like an OOM kill or a pod
