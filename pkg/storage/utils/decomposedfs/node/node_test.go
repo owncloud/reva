@@ -254,6 +254,26 @@ var _ = Describe("Node", func() {
 		})
 	})
 	Describe("Permissions", func() {
+		It("does not panic and grants no access when a grant of the user cannot be read", func() {
+			storageSpace, err := env.CreateTestStorageSpace("project", &provider.Quota{QuotaMaxBytes: 2000})
+			Expect(err).ToNot(HaveOccurred())
+			spaceRoot, err := env.Lookup.NodeFromSpaceID(env.Ctx, storageSpace.SpaceId)
+			Expect(err).ToNot(HaveOccurred())
+			u := ctxpkg.ContextMustGetUser(env.Ctx)
+
+			// a value with an unknown encoding makes ReadGrant return a nil grant and an error
+			err = spaceRoot.SetXattr(env.Ctx, prefixes.GrantUserAcePrefix+u.Id.OpaqueId, []byte{1})
+			Expect(err).ToNot(HaveOccurred())
+
+			var perms *provider.ResourcePermissions
+			var denied bool
+			Expect(func() {
+				perms, denied, err = spaceRoot.ReadUserPermissions(env.Ctx, u)
+			}).ToNot(Panic())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(denied).To(BeFalse())
+			Expect(grants.PermissionsEqual(perms, &provider.ResourcePermissions{})).To(BeTrue())
+		})
 		It("Checks the owner permissions on a personal space", func() {
 			node1, err := env.Lookup.NodeFromSpaceID(env.Ctx, env.SpaceRootRes.SpaceId)
 			Expect(err).ToNot(HaveOccurred())
@@ -357,6 +377,24 @@ var _ = Describe("Node", func() {
 			subfolderExpected := ocsconv.NewDeniedRole().CS3ResourcePermissions()
 			Expect(grants.PermissionsEqual(subfolderActual, subfolderExpected)).To(BeTrue())
 			Expect(denied).To(BeTrue())
+		})
+	})
+
+	Describe("IsProcessing", func() {
+		// Left as-is: can't tell "not written yet" from "already removed" apart
+		// without a second signal. The race is closed on the write side instead
+		// (tree_test.go's InitNewNode spec).
+		It("cannot distinguish a mid-upload node from a finished one once the other attrs are written but StatusPrefix is not", func() {
+			// xattrs backend writes keys out of order and unlocked, so a reader
+			// can see every attr except StatusPrefix.
+			n, err := env.CreateTestFile("mid-write-file", "mid-write-blob", env.SpaceRootRes.OpaqueId, env.SpaceRootRes.SpaceId, 0)
+			Expect(err).ToNot(HaveOccurred())
+
+			read, err := node.ReadNode(env.Ctx, env.Lookup, n.SpaceID, n.ID, false, nil, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(read.Exists).To(BeTrue())
+
+			Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
 		})
 	})
 

@@ -28,6 +28,7 @@ import (
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+	"github.com/owncloud/reva/v2/pkg/natsauth"
 	"github.com/owncloud/reva/v2/pkg/store"
 	"github.com/shamaton/msgpack/v2"
 	microstore "go-micro.dev/v4/store"
@@ -55,6 +56,18 @@ type Config struct {
 	EnableTLS          bool          `mapstructure:"cache_enable_tls"`
 	TLSInsecure        bool          `mapstructure:"cache_tls_insecure"`
 	TLSRootCACert      string        `mapstructure:"cache_tls_root_ca_certificate"`
+	CredsFile          string        `mapstructure:"cache_creds_file"`
+	Creds              string        `mapstructure:"cache_creds"`
+
+	// DecodedAttributesMaxEntries limits the number of decoded node attribute
+	// maps the file metadata cache keeps in its process-local decoded layer.
+	// 0 uses the built-in default (16384), a negative value disables the
+	// decoded layer.
+	DecodedAttributesMaxEntries int `mapstructure:"cache_decoded_attributes_max_entries"`
+	// DecodedAttributesMaxBytes limits the estimated memory in bytes used by
+	// the decoded layer of the file metadata cache. 0 uses the built-in
+	// default (64 MiB), a negative value disables the decoded layer.
+	DecodedAttributesMaxBytes int `mapstructure:"cache_decoded_attributes_max_bytes"`
 }
 
 // Cache handles key value operations on caches
@@ -202,6 +215,16 @@ func (cache cacheStore) Close() error {
 	return cache.s.Close()
 }
 
+// CheckCredentials checks the NATS JWT credentials of the cache. The Get*Cache
+// functions cannot return an error, so call it in the constructor that uses the cache.
+// A cache that does not use NATS does not use the credentials, so it is not checked.
+func (cfg Config) CheckCredentials() error {
+	if !store.UsesNats(cfg.Store) {
+		return nil
+	}
+	return natsauth.Check(cfg.CredsFile, cfg.Creds)
+}
+
 func getStore(cfg Config) microstore.Store {
 	return store.Create(
 		store.Store(cfg.Store),
@@ -212,6 +235,7 @@ func getStore(cfg Config) microstore.Store {
 		store.Size(cfg.Size),
 		store.DisablePersistence(cfg.DisablePersistence),
 		store.Authentication(cfg.AuthUsername, cfg.AuthPassword),
+		store.Credentials(cfg.CredsFile, cfg.Creds),
 		store.TLS(cfg.EnableTLS, cfg.TLSInsecure, cfg.TLSRootCACert),
 	)
 }

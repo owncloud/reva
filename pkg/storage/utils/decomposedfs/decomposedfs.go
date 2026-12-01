@@ -134,6 +134,7 @@ func NewDefault(m map[string]interface{}, bs tree.Blobstore, es events.Stream, l
 		microstore.Table(o.IDCache.Table),
 		store.DisablePersistence(o.IDCache.DisablePersistence),
 		store.Authentication(o.IDCache.AuthUsername, o.IDCache.AuthPassword),
+		store.Credentials(o.IDCache.CredsFile, o.IDCache.Creds),
 		store.TLS(o.IDCache.EnableTLS, o.IDCache.TLSInsecure, o.IDCache.TLSRootCACert),
 	), log)
 
@@ -882,6 +883,9 @@ func (fs *Decomposedfs) Download(ctx context.Context, ref *provider.Reference, o
 	if openReaderFunc(ri) {
 		reader, err = fs.tp.ReadBlob(n)
 		if err != nil {
+			if _, ok := err.(errtypes.IsNotFound); ok {
+				return nil, nil, err
+			}
 			return nil, nil, errors.Wrap(err, "Decomposedfs: error download blob '"+n.ID+"'")
 		}
 	}
