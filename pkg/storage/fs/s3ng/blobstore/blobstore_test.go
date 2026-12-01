@@ -16,26 +16,26 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
-package blobstore
+package blobstore_test
 
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
-	"testing"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/owncloud/reva/v2/pkg/storage/fs/s3ng/blobstore"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 )
 
 // s3 answers every DELETE with the given status; 404 carries a NoSuchKey body like GCS does.
 func s3(status int) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
 		if r.Method == http.MethodHead || r.URL.Query().Has("location") {
-			w.Header().Set("Content-Type", "application/xml")
 			_, _ = w.Write([]byte(`<LocationConstraint>us-east-1</LocationConstraint>`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(status)
 		switch status {
 		case http.StatusNotFound:
@@ -46,32 +46,34 @@ func s3(status int) *httptest.Server {
 	}))
 }
 
-func del(t *testing.T, status int) error {
-	srv := s3(status)
-	defer srv.Close()
-	bs, err := New(srv.URL, "us-east-1", "bucket", "key", "secret", Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := &node.Node{SpaceID: "space", BlobID: "aabbccdd-1111-2222-3333-444455556666"}
-	return bs.Delete(n)
-}
+var _ = Describe("Blobstore", func() {
+	Describe("Delete", func() {
+		var n *node.Node
 
-func TestDeleteMissingIsSuccess(t *testing.T) {
-	if err := del(t, http.StatusNotFound); err != nil {
-		t.Fatalf("404 NoSuchKey should count as deleted, got %v", err)
-	}
-}
+		BeforeEach(func() {
+			n = &node.Node{SpaceID: "space", BlobID: "aabbccdd-1111-2222-3333-444455556666"}
+		})
 
-func TestDeleteOK(t *testing.T) {
-	if err := del(t, http.StatusNoContent); err != nil {
-		t.Fatalf("204 should succeed, got %v", err)
-	}
-}
+		del := func(status int) error {
+			srv := s3(status)
+			defer srv.Close()
+			bs, err := blobstore.New(srv.URL, "us-east-1", "bucket", "key", "secret", blobstore.Options{})
+			Expect(err).ToNot(HaveOccurred())
+			return bs.Delete(n)
+		}
 
-func TestDeleteOtherErrorsStillFail(t *testing.T) {
-	err := del(t, http.StatusForbidden)
-	if err == nil || !strings.Contains(err.Error(), "could not delete object") {
-		t.Fatalf("403 must still fail, got %v", err)
-	}
-}
+		It("succeeds when the store deletes the object", func() {
+			Expect(del(http.StatusNoContent)).To(Succeed())
+		})
+
+		It("treats 404 NoSuchKey as already deleted", func() {
+			Expect(del(http.StatusNotFound)).To(Succeed())
+		})
+
+		It("still fails on other errors", func() {
+			err := del(http.StatusForbidden)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("could not delete object"))
+		})
+	})
+})
