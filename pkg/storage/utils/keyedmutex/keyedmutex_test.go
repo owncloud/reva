@@ -12,50 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package sync
+package keyedmutex
 
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestKeyedMutexIsExclusivePerKey checks that at most one goroutine holds a key at a time. This is the guarantee the
-// space index relies on to let only one writer per index file wait for the file lock.
+// TestKeyedMutexIsExclusivePerKey checks that at most one goroutine holds a key at a time: the guarantee the space
+// index relies on to let only one writer per index file wait for the file lock. 50 goroutines lock the same key and
+// count themselves in and out with an atomic counter; a goroutine that does not find the counter at exactly 1 after
+// counting itself in, or at exactly 0 after counting itself out, shares the key with another one, so the lock is
+// broken.
 func TestKeyedMutexIsExclusivePerKey(t *testing.T) {
 	// setup
 	var m KeyedMutex
 	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		inside  int
-		maxSeen int
+		wg     sync.WaitGroup
+		inside atomic.Int32 // goroutines that hold the key right now
 	)
 
-	// run: 50 goroutines lock the same key and count how many hold it at the same time
+	// run: 50 goroutines lock the same key, stay inside for a moment and unlock it
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			m.Lock("a")
-			mu.Lock()
-			inside++
-			maxSeen = max(maxSeen, inside)
-			mu.Unlock()
+			// check on the way in
+			if n := inside.Add(1); n != 1 {
+				t.Errorf("expected only this goroutine to hold the key, %d hold it", n)
+			}
 			time.Sleep(time.Millisecond)
-			mu.Lock()
-			inside--
-			mu.Unlock()
+			// check on the way out
+			if n := inside.Add(-1); n != 0 {
+				t.Errorf("expected no other goroutine to take the key meanwhile, %d hold it", n)
+			}
 			m.Unlock("a")
 		}()
 	}
 	wg.Wait()
 
-	// check
-	if maxSeen != 1 {
-		t.Fatalf("expected at most one holder of a key at a time, saw %d", maxSeen)
-	}
+	// TODO: also report how many goroutines held the key at the same time, not only that more than one did. That
+	// needs the highest value inside ever reached. Today this would take a CompareAndSwap loop (or a second mutex,
+	// which the test should not need besides the one it checks); the review of #868 preferred to wait for the atomic
+	// max operations that Go 1.29 is expected to bring (atomic.Int32.Max or similar) and keep the test simple until
+	// then. When reva moves to Go 1.29: keep a maxInside counter, update it with the atomic max after each Add(1) and
+	// report it in the failure message.
 }
 
 // TestKeyedMutexKeysAreIndependent checks that a locked key does not block another key, so that writers of different
@@ -104,25 +109,31 @@ func TestKeyedMutexRemovesUnusedKeys(t *testing.T) {
 	wg.Wait()
 
 	// check
-	if n := len(m.locks); n != 0 {
+	if n := m.Len(); n != 0 {
 		t.Fatalf("expected no keys left after all locks were released, got %d", n)
 	}
 }
 
-// TestKeyedMutexUnlockOfUnlockedKeyDoesNothing checks that unlocking a key that is not locked neither panics nor
-// leaves a key behind, so that an extra Unlock cannot crash the service.
-func TestKeyedMutexUnlockOfUnlockedKeyDoesNothing(t *testing.T) {
+// TestKeyedMutexUnlockOfUnlockedKeyPanics checks that unlocking a key that is not locked panics, as sync.Mutex does,
+// and leaves no key behind: an extra Unlock is a bug in the caller and has to show up instead of being ignored.
+func TestKeyedMutexUnlockOfUnlockedKeyPanics(t *testing.T) {
 	// setup
 	var m KeyedMutex
 	m.Lock("a")
 	m.Unlock("a")
 
-	// run
-	m.Unlock("a")
-	m.Unlock("never-locked")
-
-	// check: no panic, no key left
-	if n := len(m.locks); n != 0 {
+	// run and check: both a key that was unlocked already and a key that was never locked panic
+	for _, key := range []string{"a", "never-locked"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("expected Unlock of the unlocked key %q to panic", key)
+				}
+			}()
+			m.Unlock(key)
+		}()
+	}
+	if n := m.Len(); n != 0 {
 		t.Fatalf("expected no keys left, got %d", n)
 	}
 }
