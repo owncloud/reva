@@ -20,6 +20,7 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -140,13 +141,13 @@ func TestAuthenticateRPCIsBounded(t *testing.T) {
 	}
 }
 
-// The context returned by getAuthContext is what the caller runs its own RPC
+// The context returned by authContext is what the caller runs its own RPC
 // on, so the auth timeout must not be attached to it - a cancelled or
 // deadline-carrying context here would break every caller in cs3.go.
-func TestGetAuthContextReturnsAUsableContext(t *testing.T) {
+func TestAuthContextReturnsAUsableContext(t *testing.T) {
 	cs3 := systemUserCS3(startGateway(t, &respondingGateway{}), 200*time.Millisecond)
 
-	authCtx, err := cs3.getAuthContext(context.Background())
+	authCtx, _, err := cs3.authContext(context.Background())
 	require.NoError(t, err)
 	require.NotNil(t, authCtx)
 
@@ -160,7 +161,7 @@ func TestGetAuthContextReturnsAUsableContext(t *testing.T) {
 
 	// the token of the caller's context must not survive
 	tainted := metadata.AppendToOutgoingContext(context.Background(), ctxpkg.TokenHeader, "the-callers-token")
-	authCtx, err = cs3.getAuthContext(tainted)
+	authCtx, _, err = cs3.authContext(tainted)
 	require.NoError(t, err)
 	md, _ = metadata.FromOutgoingContext(authCtx)
 	assert.Equal(t, []string{"a-machine-auth-token"}, md.Get(ctxpkg.TokenHeader))
@@ -168,12 +169,26 @@ func TestGetAuthContextReturnsAUsableContext(t *testing.T) {
 
 // Without a system user there is no Authenticate call at all and the caller's
 // context has to be passed through untouched.
-func TestGetAuthContextWithoutSystemUser(t *testing.T) {
+func TestWithAuthWithoutSystemUser(t *testing.T) {
 	cs3 := NewCS3("127.0.0.1:1", "127.0.0.1:1")
 
 	type ctxKey struct{}
 	ctx := context.WithValue(context.Background(), ctxKey{}, "value")
-	authCtx, err := cs3.getAuthContext(ctx)
+	var got context.Context
+	err := cs3.withAuth(ctx, func(ctx context.Context) error { got = ctx; return nil })
 	require.NoError(t, err)
-	assert.Equal(t, ctx, authCtx)
+	assert.Equal(t, ctx, got)
+}
+
+// Without a system user the internal mark of a rejected token must not reach
+// the caller.
+func TestWithAuthWithoutSystemUserRemovesTheMark(t *testing.T) {
+	cs3 := NewCS3("127.0.0.1:1", "127.0.0.1:1")
+
+	err := cs3.withAuth(context.Background(), func(context.Context) error {
+		return statusToErr(&rpc.Status{Code: rpc.Code_CODE_UNAUTHENTICATED, Message: "no"})
+	})
+
+	require.Error(t, err)
+	assert.False(t, errors.As(err, new(unauthenticatedError)))
 }
