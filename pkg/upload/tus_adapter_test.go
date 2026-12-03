@@ -124,7 +124,7 @@ var _ = Describe("tusAdapter", func() {
 			Entry("precondition failed", errtypes.PreconditionFailed("resource is not a file"), "ERR_PRECONDITION_FAILED", http.StatusMethodNotAllowed),
 			Entry("locked", errtypes.Locked("lock-1"), "ERR_LOCKED", http.StatusLocked),
 			Entry("bad request", errtypes.BadRequest("invalid mtime"), "ERR_BAD_REQUEST", http.StatusBadRequest),
-			Entry("checksum mismatch", errtypes.ChecksumMismatch("sha1"), "ERR_CHECKSUM_MISMATCH", errtypes.StatusChecksumMismatch),
+			Entry("checksum mismatch", errtypes.ChecksumMismatch("sha1"), "ERR_CHECKSUM_MISMATCH", 460),
 			Entry("permission denied", errtypes.PermissionDenied("share was revoked"), "ERR_PERMISSION_DENIED", http.StatusForbidden),
 			Entry("insufficient storage", errtypes.InsufficientStorage("quota exceeded"), "ERR_INSUFFICIENT_STORAGE", http.StatusInsufficientStorage),
 		)
