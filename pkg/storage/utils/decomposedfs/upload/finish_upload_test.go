@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	tusd "github.com/tus/tusd/v2/pkg/handler"
+
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/aspects"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/options"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/usermapper"
@@ -100,4 +102,36 @@ func TestFinishUploadDecomposedInvalidSpaceGidCleansUpSession(t *testing.T) {
 	}
 
 	assertSessionFilesGone(t, session)
+}
+
+// TestFinishUploadReturns460OnChecksumMismatch verifies that FinishUpload wraps
+// a checksum mismatch into a tusd error with HTTP status 460, as the TUS spec §5
+// requires. Before this fix the error fell through to the default case and tusd
+// would return 500 instead.
+func TestFinishUploadReturns460OnChecksumMismatch(t *testing.T) {
+	session := newTestSession(t)
+
+	// write some content to the bin file
+	if err := os.WriteFile(session.binPath(), []byte("hello"), 0644); err != nil {
+		t.Fatalf("writing bin file: %v", err)
+	}
+	session.info.Size = 5
+	session.info.Offset = 5
+	// set a checksum that deliberately mismatches the content
+	session.SetMetadata("checksum", "sha1 0000000000000000000000000000000000000000")
+	if err := session.Persist(context.Background()); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
+
+	err := session.FinishUpload(context.Background())
+	if err == nil {
+		t.Fatal("expected FinishUpload to return an error for checksum mismatch")
+	}
+	tusdErr, ok := err.(tusd.Error)
+	if !ok {
+		t.Fatalf("expected a tusd.Error, got %T: %v", err, err)
+	}
+	if tusdErr.HTTPResponse.StatusCode != 460 {
+		t.Errorf("expected status 460, got %d", tusdErr.HTTPResponse.StatusCode)
+	}
 }
