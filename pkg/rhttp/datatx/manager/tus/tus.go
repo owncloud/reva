@@ -201,6 +201,9 @@ func (m *manager) Handler(fs storage.FS) (http.Handler, error) {
 			// chunked upload to fail with 460 Checksum Mismatch.
 			if cs := r.Header.Get(net.HeaderUploadChecksum); cs != "" && r.ContentLength > 0 {
 				id := path.Base(r.URL.Path)
+				// stable-8.2 passes fs (storage.FS) directly as a tusd.DataStore rather than
+				// the upload.Coordinator abstraction introduced in later branches. The cast is
+				// safe here: every FS used with TUS implements tusd.DataStore on this branch.
 				if datastore, ok := fs.(tusd.DataStore); ok {
 					if up, err := datastore.GetUpload(r.Context(), id); err == nil {
 						if info, err := up.GetInfo(r.Context()); err == nil &&
