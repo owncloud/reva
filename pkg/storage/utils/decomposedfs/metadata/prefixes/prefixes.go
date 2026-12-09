@@ -47,6 +47,10 @@ const (
 	// it holds the last number given out, on a revision its own.
 	RevisionSeqAttr string = OcisPrefix + "revisionseq"
 
+	// TransientRevisionAttr marks a revision kept with versioning disabled only while
+	// an upload is processing.
+	TransientRevisionAttr string = OcisPrefix + "revisiontransient"
+
 	// scanPrefix is the prefix for the virus scan status and date
 	ScanStatusPrefix string = OcisPrefix + "scanstatus"
 	ScanDatePrefix   string = OcisPrefix + "scandate"

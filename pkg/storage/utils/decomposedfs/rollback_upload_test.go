@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/storage"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
@@ -849,6 +850,160 @@ var _ = Describe("RollbackUpload", func() {
 			rollback("session-b", infoB)
 			Expect(blobID()).To(Equal("session-a"))
 		})
+	})
+
+	// Without versioning the replaced version is still kept while an upload is
+	// processing, so a failed upload can be reverted, and dropped once the file
+	// settles.
+	Context("versioning disabled", func() {
+		sizes := map[string]int64{"session-x": 10, "session-b": 20, "session-c": 30}
+
+		JustBeforeEach(func() {
+			env.Cleanup()
+			var err error
+			env, err = helpers.NewTestEnv(map[string]interface{}{"disable_versioning": true})
+			Expect(err).ToNot(HaveOccurred())
+			env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
+				Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true, ListFileVersions: true}, nil)
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+			ref.ResourceId = env.SpaceRootRes
+
+			_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-x", storage.UploadInfo{NodeExisted: false, Size: sizes["session-x"]})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-x", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-x"]})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-x")).To(Succeed())
+		})
+
+		prepare := func(id string) storage.RollbackInfo {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: true, Size: sizes[id]})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(res.VersionCreated).To(BeFalse())
+			return storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff}
+		}
+		// a superseded upload's commit is refused: its content can never be visible
+		finish := func(id string, commit bool, info storage.RollbackInfo) bool {
+			if commit {
+				err := env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes[id]})
+				if err == nil {
+					Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+					return true
+				}
+				_, aborted := err.(errtypes.IsAborted)
+				Expect(aborted).To(BeTrue(), "got %v", err)
+			}
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, id, info)).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+			return false
+		}
+		settled := func(want string, base uint64) {
+			Expect(blobID()).To(Equal(want))
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+			Expect(dirSize()).To(Equal(base + uint64(sizes[want])))
+			revs, err := filepath.Glob(n.InternalPath() + node.RevisionIDDelimiter + "*")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(BeEmpty())
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == want }))
+		}
+
+		It("keeps the file when the upload fails", func() {
+			base := dirSize() - uint64(sizes["session-x"])
+			info := prepare("session-b")
+			listed, err := env.Fs.ListRevisions(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(listed).To(BeEmpty())
+			finish("session-b", false, info)
+			settled("session-x", base)
+		})
+
+		It("drops the replaced version and its blob once the upload commits", func() {
+			base := dirSize() - uint64(sizes["session-x"])
+			info := prepare("session-b")
+			Expect(finish("session-b", true, info)).To(BeTrue())
+			settled("session-b", base)
+			env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == "session-x" }))
+		})
+
+		It("does not leak the blob of an upload superseded during its blob write", func() {
+			prepare("session-b")
+			prepare("session-c")
+			env.Blobstore.ExpectedCalls = nil
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+			env.Blobstore.On("UploadFromReader", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == "session-b" }), mock.Anything, mock.Anything).
+				Run(func(mock.Arguments) {
+					// session-c commits while session-b's blob is being written
+					Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-c", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-c"]})).To(Succeed())
+				}).Return(nil)
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			err := env.Fs.CommitUpload(env.Ctx, ref, "session-b", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-b"]})
+			if err == nil {
+				n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+				Expect(err).ToNot(HaveOccurred())
+				revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", false)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(revs).ToNot(BeEmpty(), "session-b's blob is written but nothing references it")
+				return
+			}
+			env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == "session-b" }))
+		})
+
+		It("keeps the versions created while versioning was enabled", func() {
+			prepare("session-b")
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-x", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+			// as if it was created before versioning was disabled
+			if err := env.Lookup.MetadataBackend().Remove(env.Ctx, revs[0], prefixes.TransientRevisionAttr, true); err != nil {
+				Expect(metadata.IsAttrUnset(err)).To(BeTrue(), "got %v", err)
+			}
+
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-b", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-b"]})).To(Succeed())
+			_, err = os.Stat(revs[0])
+			Expect(err).ToNot(HaveOccurred())
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.Anything)
+			listed, err := env.Fs.ListRevisions(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(listed).To(HaveLen(1))
+		})
+
+		DescribeTable("overlapping uploads end on the last committed version",
+			func(commitB, commitC, cFirst bool) {
+				base := dirSize() - uint64(sizes["session-x"])
+				infoB := prepare("session-b")
+				infoC := prepare("session-c")
+				var okB, okC bool
+				if cFirst {
+					okC = finish("session-c", commitC, infoC)
+					okB = finish("session-b", commitB, infoB)
+				} else {
+					okB = finish("session-b", commitB, infoB)
+					okC = finish("session-c", commitC, infoC)
+				}
+				want := "session-x"
+				switch {
+				case okC:
+					want = "session-c"
+				case okB:
+					want = "session-b"
+				}
+				settled(want, base)
+			},
+			Entry("b commits, c commits", true, true, false),
+			Entry("b commits, c rolls back", true, false, false),
+			Entry("b rolls back, c commits", false, true, false),
+			Entry("b rolls back, c rolls back", false, false, false),
+			Entry("c commits, b commits", true, true, true),
+			Entry("c commits, b rolls back", true, false, true),
+			Entry("c rolls back, b commits", false, true, true),
+			Entry("c rolls back, b rolls back", false, false, true),
+		)
 	})
 
 	Context("new node (NodeExists=false)", func() {

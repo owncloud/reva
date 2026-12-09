@@ -80,6 +80,10 @@ func (fs *Decomposedfs) ListRevisions(ctx context.Context, ref *provider.Referen
 			if fs.lu.MetadataBackend().IsMetaFile(items[i]) || strings.HasSuffix(items[i], ".mlock") {
 				continue
 			}
+			// kept with versioning disabled only while an upload is processing
+			if _, err := fs.lu.MetadataBackend().Get(ctx, items[i], prefixes.TransientRevisionAttr); err == nil {
+				continue
+			}
 
 			if fi, err := os.Stat(items[i]); err == nil {
 				parts := strings.SplitN(fi.Name(), node.RevisionIDDelimiter, 2)

@@ -1521,7 +1521,7 @@ func (n *Node) RemoveProcessingRevisions(ctx context.Context, sessionID string) 
 		return err
 	}
 	for _, rev := range revisions {
-		if err := n.removeRevision(ctx, rev); err != nil {
+		if err := n.RemoveRevision(ctx, rev); err != nil {
 			return err
 		}
 	}
@@ -1566,7 +1566,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		if _, ok := attrs[prefixes.BlobIDAttr]; !ok {
 			// a revision PrepareUpload created but failed to copy metadata into
 			appctx.GetLogger(ctx).Error().Str("revision", rev).Msg("revision has no blob id, removing it")
-			if err := n.removeRevision(ctx, rev); err != nil {
+			if err := n.RemoveRevision(ctx, rev); err != nil {
 				return 0, err
 			}
 			continue
@@ -1591,7 +1591,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		if err := n.SetXattrsWithContext(ctx, restore, false); err != nil {
 			return 0, err
 		}
-		if err := n.removeRevision(ctx, rev); err != nil {
+		if err := n.RemoveRevision(ctx, rev); err != nil {
 			appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not remove restored revision")
 		}
 		return size, nil
@@ -1618,6 +1618,11 @@ func (n *Node) revisionSeq(ctx context.Context, path string) (int64, error) {
 		return 0, err
 	}
 	return strconv.ParseInt(string(v), 10, 64)
+}
+
+// Revisions returns the paths of the node's revisions, the last captured first.
+func (n *Node) Revisions(ctx context.Context) ([]string, error) {
+	return n.revisionsNewestFirst(ctx)
 }
 
 // revisionsNewestFirst returns the node's revisions, the last captured first. The
@@ -1663,8 +1668,8 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	return sorted, nil
 }
 
-// removeRevision removes a revision and its metadata.
-func (n *Node) removeRevision(ctx context.Context, rev string) error {
+// RemoveRevision removes a revision and its metadata.
+func (n *Node) RemoveRevision(ctx context.Context, rev string) error {
 	// the revision before its metadata, so a failure never leaves a revision
 	// without metadata that a later restore would pick up
 	if err := os.RemoveAll(rev); err != nil {
