@@ -24,6 +24,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -254,6 +255,7 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 
 	var (
 		sizeDiff       int64
+		revisionSeq    int64
 		versionCreated bool
 		versionPath    string
 		oldAttrs       node.Attributes
@@ -393,6 +395,14 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 			}, f, true); err != nil {
 				return nil, err
 			}
+			if revisionSeq, err = n.NextRevisionSeq(ctx); err != nil {
+				return nil, err
+			}
+			if err := fs.lu.MetadataBackend().SetMultiple(ctx, versionPath, map[string][]byte{
+				prefixes.RevisionSeqAttr: []byte(strconv.FormatInt(revisionSeq, 10)),
+			}, true); err != nil {
+				return nil, err
+			}
 			if err := os.Chtimes(versionPath, oldMtime, oldMtime); err != nil {
 				return nil, errtypes.InternalError(fmt.Sprintf("failed to set mtime on version node: %s", err))
 			}
@@ -422,6 +432,9 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 	attrs[prefixes.ChecksumPrefix+"adler32"] = info.Checksums.Adler32
 	// in the same batch, so marking the node costs no write of its own
 	attrs.SetString(prefixes.StatusPrefix, node.ProcessingStatus+sessionID)
+	if versionCreated {
+		attrs.SetInt64(prefixes.RevisionSeqAttr, revisionSeq)
+	}
 
 	mtime := time.Now()
 	if !info.MTime.IsZero() {

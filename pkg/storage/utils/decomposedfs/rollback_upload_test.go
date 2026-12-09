@@ -509,6 +509,11 @@ var _ = Describe("RollbackUpload", func() {
 		Expect(err).ToNot(HaveOccurred())
 		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
 		Expect(err).ToNot(HaveOccurred())
+		// revisions from before capture numbers, so the name orders them
+		revs, err := n.RevisionsWithBlobID(env.Ctx, "session-a", false)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(HaveLen(1))
+		Expect(env.Lookup.MetadataBackend().Remove(env.Ctx, revs[0], prefixes.RevisionSeqAttr, true)).To(Succeed())
 		empty := n.InternalPath() + node.RevisionIDDelimiter + time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
 		Expect(os.WriteFile(empty, nil, 0600)).To(Succeed())
 
@@ -707,6 +712,55 @@ var _ = Describe("RollbackUpload", func() {
 		Expect(os.WriteFile(broken+".mpk", []byte("not messagepack"), 0600)).To(Succeed())
 
 		Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-a", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})).To(Succeed())
+	})
+
+	// Revisions are named after the replaced version's mtime, which the client sets,
+	// so the newest name is not always the version an upload replaced.
+	Context("a client sends an older mtime than the version before", func() {
+		older := time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)
+		newer := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		})
+		prepare := func(id string, mtime time.Time, existed bool) storage.RollbackInfo {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: 10, MTime: mtime})
+			Expect(err).ToNot(HaveOccurred())
+			return storage.RollbackInfo{NodeExisted: existed, SizeDiff: res.SizeDiff}
+		}
+		commit := func(id string) {
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+		}
+		JustBeforeEach(func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			prepare("session-x", newer, false)
+			commit("session-x")
+		})
+
+		It("restores the version the rolled back upload replaced", func() {
+			prepare("session-a", older, true)
+			commit("session-a")
+			info := prepare("session-b", time.Time{}, true)
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", info)).To(Succeed())
+			Expect(blobID()).To(Equal("session-a"))
+		})
+
+		It("lets an upload still processing own the file again", func() {
+			prepare("session-a", older, true)
+			info := prepare("session-b", time.Time{}, true)
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", info)).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-b")).To(Succeed())
+			commit("session-a")
+
+			Expect(blobID()).To(Equal("session-a"))
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+		})
 	})
 
 	Context("new node (NodeExists=false)", func() {

@@ -1599,7 +1599,30 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 	return 0, n.Purge(ctx)
 }
 
-// revisionsNewestFirst returns the node's revisions, the newest first.
+// NextRevisionSeq returns the capture number for a revision about to be created from
+// the node, one more than the last one given out. The caller must hold the node's
+// metadata lock and store the number on the node and the revision.
+func (n *Node) NextRevisionSeq(ctx context.Context) (int64, error) {
+	seq, err := n.revisionSeq(ctx, n.InternalPath())
+	return seq + 1, err
+}
+
+// revisionSeq reads the capture number at path, 0 if it has none, as revisions
+// created before the number existed.
+func (n *Node) revisionSeq(ctx context.Context, path string) (int64, error) {
+	v, err := n.lu.MetadataBackend().Get(ctx, path, prefixes.RevisionSeqAttr)
+	switch {
+	case metadata.IsAttrUnset(err):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	}
+	return strconv.ParseInt(string(v), 10, 64)
+}
+
+// revisionsNewestFirst returns the node's revisions, the last captured first. The
+// revision name is the replaced version's mtime, which the client sets, so it only
+// orders revisions without a capture number, which all predate those with one.
 func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	revPrefix := n.InternalPath() + RevisionIDDelimiter
 	paths, err := filepath.Glob(revPrefix + "*")
@@ -1608,6 +1631,7 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	}
 	type revision struct {
 		path string
+		seq  int64
 		date time.Time
 	}
 	revisions := make([]revision, 0, len(paths))
@@ -1620,9 +1644,18 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 			appctx.GetLogger(ctx).Error().Str("revision", rev).Err(err).Msg("error parsing revision date")
 			continue
 		}
-		revisions = append(revisions, revision{rev, date})
+		seq, err := n.revisionSeq(ctx, rev)
+		if err != nil {
+			appctx.GetLogger(ctx).Error().Str("revision", rev).Err(err).Msg("could not read revision capture number")
+		}
+		revisions = append(revisions, revision{rev, seq, date})
 	}
-	sort.Slice(revisions, func(i, j int) bool { return revisions[i].date.After(revisions[j].date) })
+	sort.Slice(revisions, func(i, j int) bool {
+		if revisions[i].seq != revisions[j].seq {
+			return revisions[i].seq > revisions[j].seq
+		}
+		return revisions[i].date.After(revisions[j].date)
+	})
 	sorted := make([]string, len(revisions))
 	for i, r := range revisions {
 		sorted[i] = r.path
