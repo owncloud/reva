@@ -268,7 +268,12 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 	newRevisionPath := fs.lu.InternalPath(spaceID, kp[0]+node.RevisionIDDelimiter+mtime.UTC().Format(time.RFC3339Nano))
 
 	// touch new revision
-	if _, err := os.Create(newRevisionPath); err != nil {
+	// not over an existing revision, which may be the one being restored
+	if revFile, err := os.OpenFile(newRevisionPath, os.O_CREATE|os.O_EXCL, 0600); err == nil {
+		revFile.Close()
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	} else if newRevisionPath, err = fs.createRevisionAfter(n, mtime); err != nil {
 		return nil, err
 	}
 	defer func() {

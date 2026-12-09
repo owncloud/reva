@@ -763,6 +763,94 @@ var _ = Describe("RollbackUpload", func() {
 		})
 	})
 
+	// An upload names the revision of the version it replaces after that version's
+	// mtime, so it collides with an existing revision when a client sends the same
+	// mtime again.
+	Context("a revision name that is already taken", func() {
+		mtime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		same := storage.UploadChecksums{SHA1: []byte("sha1"), MD5: []byte("md5"), Adler32: []byte("adler32")}
+		other := storage.UploadChecksums{SHA1: []byte("sha1-2"), MD5: []byte("md5-2"), Adler32: []byte("adler32-2")}
+
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+		})
+		prepare := func(id string, sums storage.UploadChecksums, existed bool) storage.RollbackInfo {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: 10, MTime: mtime, Checksums: sums})
+			Expect(err).ToNot(HaveOccurred())
+			return storage.RollbackInfo{NodeExisted: existed, SizeDiff: res.SizeDiff}
+		}
+		commit := func(id string) {
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+		}
+		rollback := func(id string, info storage.RollbackInfo) {
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, id, info)).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+		}
+		JustBeforeEach(func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			prepare("session-x", same, false)
+			commit("session-x")
+		})
+
+		It("keeps the existing revision's blob while the replaced version is processing", func() {
+			infoA := prepare("session-a", same, true)
+			infoB := prepare("session-b", same, true)
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.Anything)
+
+			rollback("session-a", infoA)
+			rollback("session-b", infoB)
+			Expect(blobID()).To(Equal("session-x"))
+		})
+
+		It("does not delete the file's own blob for a leftover revision of it", func() {
+			// a copy of the node at the name its next revision gets, as a failed
+			// revision cleanup leaves it
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			leftover := n.InternalPath() + node.RevisionIDDelimiter + mtime.Format(time.RFC3339Nano)
+			Expect(os.WriteFile(leftover, nil, 0600)).To(Succeed())
+			Expect(env.Lookup.CopyMetadata(env.Ctx, n.InternalPath(), leftover, func(name string, value []byte) ([]byte, bool) {
+				return value, strings.HasPrefix(name, prefixes.ChecksumPrefix) || name == prefixes.BlobIDAttr || name == prefixes.BlobsizeAttr || name == prefixes.MTimeAttr || name == prefixes.TypeAttr
+			}, true)).To(Succeed())
+
+			infoA := prepare("session-a", same, true)
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == "session-x" }))
+			rollback("session-a", infoA)
+			Expect(blobID()).To(Equal("session-x"))
+		})
+
+		It("keeps both versions when a restore's new revision name is taken", func() {
+			prepare("session-a", other, true)
+			commit("session-a")
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-x", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+
+			// the node's mtime is the restored revision's name
+			_, err = env.Fs.RestoreRevision(env.Ctx, ref, n.ID+strings.TrimPrefix(revs[0], n.InternalPath()))
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(blobID()).To(Equal("session-x"))
+			revs, err = n.RevisionsWithBlobID(env.Ctx, "session-a", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+		})
+
+		It("does not refuse an upload when the versions differ", func() {
+			prepare("session-a", other, true)
+			commit("session-a")
+			infoB := prepare("session-b", same, true)
+
+			rollback("session-b", infoB)
+			Expect(blobID()).To(Equal("session-a"))
+		})
+	})
+
 	Context("new node (NodeExists=false)", func() {
 		It("returns nil without error", func() {
 			missingRef := &provider.Reference{

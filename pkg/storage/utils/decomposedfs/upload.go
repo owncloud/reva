@@ -349,14 +349,13 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 		if !fs.o.DisableVersioning {
 			versionPath = fs.lu.InternalPath(n.SpaceID, n.ID+node.RevisionIDDelimiter+oldMtime.UTC().Format(time.RFC3339Nano))
 			revFile, err := os.OpenFile(versionPath, os.O_CREATE|os.O_EXCL, 0600)
-			if err != nil {
-				if !errors.Is(err, os.ErrExist) {
-					return nil, err
-				}
-				// revision with this mtime already exists; verify blobs match then reclaim the slot
-				if err := validateChecksums(ctx, fs.lu, n, versionPath); err != nil {
-					return nil, err
-				}
+			switch {
+			case err == nil:
+				revFile.Close()
+			case !errors.Is(err, os.ErrExist):
+				return nil, err
+			case fs.canReclaimRevision(ctx, n, oldAttrs, versionPath):
+				// the same, written content twice under one name: keep one blob
 				blobID, _, err := fs.lu.ReadBlobIDAndSizeAttr(ctx, versionPath, nil)
 				if err != nil {
 					return nil, err
@@ -372,8 +371,12 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 					return nil, err
 				}
 				f2.Close()
-			} else {
-				revFile.Close()
+			default:
+				// The existing revision may be the only reference to its blob, or
+				// the content differs, so keep both.
+				if versionPath, err = fs.createRevisionAfter(n, oldMtime); err != nil {
+					return nil, err
+				}
 			}
 			// The copy below only adds keys, so metadata left at this path, by a
 			// reclaimed revision or a failed purge, would survive it.
@@ -665,6 +668,47 @@ func (fs *Decomposedfs) rollbackOrphaned(ctx context.Context, ref *provider.Refe
 		appctx.GetLogger(ctx).Error().Err(err).Str("path", childEntry).Msg("RollbackUpload: removing orphaned child entry failed")
 	}
 	return nil
+}
+
+// canReclaimRevision reports whether the existing revision at versionPath can give
+// up its blob for the version about to be captured: both are written, neither is
+// still processing, and their checksums match.
+func (fs *Decomposedfs) canReclaimRevision(ctx context.Context, n *node.Node, nodeAttrs node.Attributes, versionPath string) bool {
+	if strings.HasPrefix(string(nodeAttrs[prefixes.StatusPrefix]), node.ProcessingStatus) {
+		return false
+	}
+	status, err := fs.lu.MetadataBackend().Get(ctx, versionPath, prefixes.StatusPrefix)
+	if err != nil && !metadata.IsAttrUnset(err) {
+		return false
+	}
+	if strings.HasPrefix(string(status), node.ProcessingStatus) {
+		return false
+	}
+	// the blob it would delete must be referenced by this revision only
+	blobID, err := fs.lu.MetadataBackend().Get(ctx, versionPath, prefixes.BlobIDAttr)
+	if err != nil || len(blobID) == 0 || string(blobID) == string(nodeAttrs[prefixes.BlobIDAttr]) {
+		return false
+	}
+	if others, err := n.RevisionsWithBlobID(ctx, string(blobID), false); err != nil || len(others) != 1 {
+		return false
+	}
+	return validateChecksums(ctx, fs.lu, n, versionPath) == nil
+}
+
+// createRevisionAfter creates a revision of n named a little after mtime, for when the
+// name mtime gives is taken. The name only orders revisions without a capture number.
+func (fs *Decomposedfs) createRevisionAfter(n *node.Node, mtime time.Time) (string, error) {
+	for i := 1; i <= 1000; i++ {
+		path := fs.lu.InternalPath(n.SpaceID, n.ID+node.RevisionIDDelimiter+mtime.Add(time.Duration(i)).UTC().Format(time.RFC3339Nano))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			return path, f.Close()
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", errtypes.InternalError("could not find a free revision name")
 }
 
 func validateChecksums(ctx context.Context, lu node.PathLookup, n *node.Node, versionPath string) error {
