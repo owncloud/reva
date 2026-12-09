@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
+	"github.com/owncloud/reva/v2/pkg/events"
 	"github.com/owncloud/reva/v2/pkg/storage"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
@@ -1004,6 +1005,83 @@ var _ = Describe("RollbackUpload", func() {
 			Entry("c rolls back, b commits", false, true, true),
 			Entry("c rolls back, b rolls back", false, false, true),
 		)
+	})
+
+	// "ocis storage-users uploads delete-stale-nodes" sends RevertRevision for every
+	// metadata file marked processing whose upload session is gone, revisions included.
+	Context("a stale upload reverted by RevertRevision", func() {
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-x", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-x", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-x")).To(Succeed())
+		})
+		prepare := func(id string, size int64) {
+			_, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: true, Size: size})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		revert := func(opaqueID string) {
+			ch := make(chan events.Event, 1)
+			ch <- events.Event{Event: events.RevertRevision{ResourceID: &provider.ResourceId{SpaceId: env.SpaceRootRes.SpaceId, OpaqueId: opaqueID}}}
+			close(ch)
+			env.Fs.ConsumeRevisionEvents(ch)
+		}
+		node_ := func() *node.Node {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			return n
+		}
+
+		It("reverts the node and its folder size", func() {
+			base := dirSize() - 10
+			prepare("session-b", 20)
+			revert(node_().ID)
+
+			Expect(blobID()).To(Equal("session-x"))
+			Expect(node_().IsProcessing(env.Ctx)).To(BeFalse())
+			Expect(dirSize()).To(Equal(base + 10))
+		})
+
+		It("leaves an upload still processing owning the node", func() {
+			prepare("session-a", 10)
+			prepare("session-b", 20)
+			revert(node_().ID)
+
+			Expect(blobID()).To(Equal("session-a"))
+			id, err := node_().ProcessingID(env.Ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(id).To(Equal("session-a"))
+		})
+
+		It("leaves an upload whose session still exists alone", func() {
+			prepare("session-b", 20)
+			// a new upload took over after the command found the node stale
+			Expect(os.MkdirAll(env.Options.UploadDirectory, 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(env.Options.UploadDirectory, "session-b.info"), []byte("{}"), 0600)).To(Succeed())
+			revert(node_().ID)
+
+			Expect(blobID()).To(Equal("session-b"))
+			Expect(node_().IsProcessing(env.Ctx)).To(BeTrue())
+		})
+
+		It("drops a stale revision instead of treating it as a node", func() {
+			prepare("session-a", 10)
+			prepare("session-b", 20)
+			n := node_()
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-a", true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+
+			// session-a's upload session is gone
+			revert(n.ID + strings.TrimPrefix(revs[0], n.InternalPath()))
+
+			_, err = os.Stat(revs[0])
+			Expect(os.IsNotExist(err)).To(BeTrue())
+			Expect(blobID()).To(Equal("session-b"))
+		})
 	})
 
 	Context("new node (NodeExists=false)", func() {

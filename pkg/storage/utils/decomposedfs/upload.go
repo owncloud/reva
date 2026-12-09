@@ -542,12 +542,18 @@ func (fs *Decomposedfs) RollbackUpload(ctx context.Context, ref *provider.Refere
 		return n.RemoveProcessingRevisions(ctx, sessionID)
 	}
 
+	return fs.revertOwnedLocked(ctx, n, sessionID, info.NodeExisted)
+}
+
+// revertOwnedLocked reverts the node sessionID owns to the version before it, or
+// purges it if the upload created it. The caller must hold the node's metadata lock.
+func (fs *Decomposedfs) revertOwnedLocked(ctx context.Context, n *node.Node, sessionID string, nodeExisted bool) error {
 	_, before, err := fs.lu.ReadBlobIDAndSizeAttr(ctx, n.InternalPath(), nil)
 	if err != nil {
 		return fmt.Errorf("RollbackUpload: could not read blob size: %w", err)
 	}
 	var after int64
-	if info.NodeExisted {
+	if nodeExisted {
 		// skipping a leftover capture of this session's own blob, see below
 		if after, err = n.RevertCurrentRevisionLocked(ctx, sessionID); err != nil {
 			return err
@@ -563,21 +569,69 @@ func (fs *Decomposedfs) RollbackUpload(ctx context.Context, ref *provider.Refere
 	// By what the node lost, not the session's SizeDiff: a dropped revision of an
 	// earlier upload may have been skipped.
 	fs.revertPropagation(ctx, n, before-after)
-	if info.NodeExisted {
-		n.ResetXattrsCache()
-		if !n.IsProcessing(ctx) {
-			fs.dropRevisions(ctx, n)
-		}
+	if !nodeExisted {
+		return nil
 	}
 
 	// A revision still marked for this session is left only when removing a
 	// restored revision failed. Its blob will not be written.
-	if info.NodeExisted {
-		if err := n.RemoveProcessingRevisions(ctx, sessionID); err != nil {
-			appctx.GetLogger(ctx).Error().Err(err).Str("nodeid", n.ID).Msg("RollbackUpload: could not remove leftover revisions")
-		}
+	if err := n.RemoveProcessingRevisions(ctx, sessionID); err != nil {
+		appctx.GetLogger(ctx).Error().Err(err).Str("nodeid", n.ID).Msg("RollbackUpload: could not remove leftover revisions")
+	}
+	n.ResetXattrsCache()
+	if !n.IsProcessing(ctx) {
+		fs.dropRevisions(ctx, n)
 	}
 	return nil
+}
+
+// revertStale reverts what an upload whose session is gone left behind, for the
+// RevertRevision event "ocis storage-users uploads delete-stale-nodes" sends for
+// every metadata file marked processing without a session. A node is reverted like
+// a failed upload. A revision, addressed as <node id>.REV.<time>, is dropped with the
+// node's other revisions still marked for that upload: its blob will never be written.
+func (fs *Decomposedfs) revertStale(ctx context.Context, id *provider.ResourceId) error {
+	nodeID, revision, isRevision := strings.Cut(id.GetOpaqueId(), node.RevisionIDDelimiter)
+	n, err := fs.lu.NodeFromID(ctx, &provider.ResourceId{StorageId: id.GetStorageId(), SpaceId: id.GetSpaceId(), OpaqueId: nodeID})
+	if err != nil {
+		return err
+	}
+	if !n.Exists {
+		return nil
+	}
+	if n.SpaceRoot, err = node.ReadNode(ctx, fs.lu, n.SpaceID, n.SpaceID, false, nil, false); err != nil {
+		return err
+	}
+	return fs.withNodeLock(ctx, n, func() error {
+		var (
+			status []byte
+			err    error
+		)
+		if isRevision {
+			status, err = fs.lu.MetadataBackend().Get(ctx, n.InternalPath()+node.RevisionIDDelimiter+revision, prefixes.StatusPrefix)
+		} else {
+			status, err = n.Xattr(ctx, prefixes.StatusPrefix)
+		}
+		switch {
+		case metadata.IsAttrUnset(err), errors.Is(err, os.ErrNotExist):
+			return nil // no longer stale
+		case err != nil:
+			return err
+		}
+		sessionID, ok := strings.CutPrefix(string(status), node.ProcessingStatus)
+		if !ok || sessionID == "" {
+			return nil
+		}
+		// The command found the upload's session gone, but it only sends the node: by
+		// now a new upload may own it.
+		if _, err := os.Stat(filepath.Join(fs.o.UploadDirectory, sessionID+".info")); err == nil {
+			return nil
+		}
+		if isRevision {
+			return n.RemoveProcessingRevisions(ctx, sessionID)
+		}
+		return fs.revertOwnedLocked(ctx, n, sessionID, true)
+	})
 }
 
 func (fs *Decomposedfs) revertPropagation(ctx context.Context, n *node.Node, sizeDiff int64) {
