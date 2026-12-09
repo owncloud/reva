@@ -1,16 +1,31 @@
 package decomposedfs_test
 
 import (
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/storage"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
+	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/stretchr/testify/mock"
 )
+
+// messagepack, so revision metadata is a file a test can corrupt or leave behind.
+// No metadata cache: its keys are relative to the root, so two such envs in one
+// process would share entries.
+var messagepackConfig = map[string]interface{}{
+	"metadata_backend":  "messagepack",
+	"filemetadatacache": map[string]interface{}{"cache_store": "noop"},
+}
 
 var _ = Describe("RollbackUpload", func() {
 	var (
@@ -28,6 +43,7 @@ var _ = Describe("RollbackUpload", func() {
 				InitiateFileUpload: true,
 				Stat:               true,
 				ListFileVersions:   true,
+				RestoreFileVersion: true,
 			}, nil)
 
 		ref = &provider.Reference{
@@ -41,6 +57,20 @@ var _ = Describe("RollbackUpload", func() {
 			env.Cleanup()
 		}
 	})
+
+	blobID := func() string {
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		b, err := n.Xattr(env.Ctx, prefixes.BlobIDAttr)
+		Expect(err).ToNot(HaveOccurred())
+		return string(b)
+	}
+
+	dirSize := func() uint64 {
+		info, err := env.Fs.GetMD(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: "/dir1"}, []string{}, []string{})
+		Expect(err).ToNot(HaveOccurred())
+		return info.Size
+	}
 
 	Context("versioning enabled, existing node, session owns node", func() {
 		It("restores previous version, removes version file, reverts size propagation", func() {
@@ -114,6 +144,515 @@ var _ = Describe("RollbackUpload", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(string(blobID)).To(Equal("session-b"))
 		})
+
+		// session-b is still in postprocessing when session-c overwrites the node, so
+		// session-c's revision references session-b's blob. When session-b's commit
+		// then fails, rolling back session-c must not restore that missing blob.
+		It("drops the revision referencing its blob, so a later rollback restores the last good version", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+
+			resB, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-b")).To(Succeed())
+
+			resC, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-c")).To(Succeed())
+
+			dirSizeBefore := dirSize()
+
+			// session-b's blob commit fails while session-c owns the node
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: resB.SizeDiff})).To(Succeed())
+
+			revs, err := env.Fs.ListRevisions(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+
+			// session-c is then rejected by postprocessing
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: resC.SizeDiff})).To(Succeed())
+
+			Expect(blobID()).To(Equal("session-a"))
+			// both size changes are reverted: 30 -> 10
+			Expect(dirSize()).To(Equal(dirSizeBefore - 20))
+		})
+
+		// Same as above, but session-c is rolled back first and restores session-b's
+		// revision onto the node before session-b's commit fails.
+		It("reverts the node when a later rollback restored its blob onto it", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+
+			resB, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-b")).To(Succeed())
+
+			resC, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-c")).To(Succeed())
+
+			dirSizeBefore := dirSize()
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: resC.SizeDiff})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-c")).To(Succeed())
+			Expect(blobID()).To(Equal("session-b"))
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: resB.SizeDiff})).To(Succeed())
+
+			Expect(blobID()).To(Equal("session-a"))
+			Expect(dirSize()).To(Equal(dirSizeBefore - 20))
+			revs, err := env.Fs.ListRevisions(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(BeEmpty())
+		})
+	})
+
+	Context("CommitUpload after the session was rolled back as superseded", func() {
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		})
+
+		commit := func(sessionID string) error {
+			return env.Fs.CommitUpload(env.Ctx, ref, sessionID, storage.UploadSource{Body: io.NopCloser(strings.NewReader("0123456789")), Length: 10})
+		}
+
+		It("refuses to write a blob nothing references", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			resB, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-b")).To(Succeed())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, true, "session-c")).To(Succeed())
+
+			// session-b is aborted while session-c owns the node, then restarted
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: resB.SizeDiff})).To(Succeed())
+
+			err = commit("session-b")
+			Expect(err).To(HaveOccurred())
+			_, aborted := err.(errtypes.IsAborted)
+			Expect(aborted).To(BeTrue())
+			env.Blobstore.AssertNotCalled(GinkgoT(), "UploadFromReader", mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		It("still writes the blob of an upload a later upload captured in a revision", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(commit("session-a")).To(Succeed())
+			Expect(commit("session-b")).To(Succeed())
+			env.Blobstore.AssertNumberOfCalls(GinkgoT(), "UploadFromReader", 2)
+		})
+	})
+
+	// Two uploads overlap: session-c overwrites the node while session-b is still in
+	// postprocessing. Every combination of their outcomes, in both orders, must
+	// leave the node on the last committed version, not processing, with the folder
+	// size matching the file and no revision pointing at an unwritten blob. A late,
+	// repeated rollback of either session must change nothing.
+	Context("overlapping uploads, every outcome", func() {
+		type outcome struct {
+			commitB, commitC, cFirst bool
+		}
+		sizes := map[string]int64{"session-a": 10, "session-b": 20, "session-c": 30}
+
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		})
+
+		DescribeTable("ends on the last committed version",
+			func(o outcome) {
+				_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+				Expect(err).ToNot(HaveOccurred())
+				_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: sizes["session-a"]})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-a", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-a"]})).To(Succeed())
+				Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-a")).To(Succeed())
+				base := int64(dirSize()) - sizes["session-a"]
+
+				diff := map[string]int64{}
+				for _, id := range []string{"session-b", "session-c"} {
+					res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: true, Size: sizes[id]})
+					Expect(err).ToNot(HaveOccurred())
+					diff[id] = res.SizeDiff
+				}
+
+				rollback := func(id string) {
+					Expect(env.Fs.RollbackUpload(env.Ctx, ref, id, storage.RollbackInfo{NodeExisted: true, SizeDiff: diff[id]})).To(Succeed())
+					Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+				}
+				finish := func(id string, commit bool) {
+					if !commit {
+						rollback(id)
+						return
+					}
+					Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes[id]})).To(Succeed())
+					Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+				}
+				if o.cFirst {
+					finish("session-c", o.commitC)
+					finish("session-b", o.commitB)
+				} else {
+					finish("session-b", o.commitB)
+					finish("session-c", o.commitC)
+				}
+
+				want := "session-a"
+				committed := map[string]bool{"session-a": true, "session-b": o.commitB, "session-c": o.commitC}
+				switch {
+				case o.commitC:
+					want = "session-c"
+				case o.commitB:
+					want = "session-b"
+				}
+
+				check := func() {
+					Expect(blobID()).To(Equal(want))
+					n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+					Expect(int64(dirSize())).To(Equal(base + sizes[want]))
+					revs, err := env.Fs.ListRevisions(env.Ctx, ref)
+					Expect(err).ToNot(HaveOccurred())
+					for _, rev := range revs {
+						revBlob, err := env.Lookup.MetadataBackend().Get(env.Ctx, n.InternalPath()+node.RevisionIDDelimiter+rev.Key[strings.LastIndex(rev.Key, node.RevisionIDDelimiter)+len(node.RevisionIDDelimiter):], prefixes.BlobIDAttr)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(committed[string(revBlob)]).To(BeTrue(), "revision references unwritten blob %s", revBlob)
+					}
+				}
+				check()
+
+				// redelivered events
+				Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: diff["session-b"]})).To(Succeed())
+				Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: diff["session-c"]})).To(Succeed())
+				check()
+			},
+			Entry("b commits, c commits", outcome{commitB: true, commitC: true}),
+			Entry("b commits, c rolls back", outcome{commitB: true}),
+			Entry("b rolls back, c commits", outcome{commitC: true}),
+			Entry("b rolls back, c rolls back", outcome{}),
+			Entry("c commits, b commits", outcome{commitB: true, commitC: true, cFirst: true}),
+			Entry("c commits, b rolls back", outcome{commitC: true, cFirst: true}),
+			Entry("c rolls back, b commits", outcome{commitB: true, cFirst: true}),
+			Entry("c rolls back, b rolls back", outcome{cFirst: true}),
+		)
+	})
+
+	Context("a version captured around a commit", func() {
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		})
+		body := func(size int64) storage.UploadSource {
+			return storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: size}
+		}
+		setup := func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-a", body(10))).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-a")).To(Succeed())
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+		}
+
+		// session-c overwrites the node after session-b's blob is written but before
+		// the coordinator unmarks session-b
+		It("is not restored as processing once its blob is written", func() {
+			setup()
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-b", body(20))).To(Succeed())
+			resC, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-b")).To(Succeed())
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: resC.SizeDiff})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-c")).To(Succeed())
+
+			Expect(blobID()).To(Equal("session-b"))
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+		})
+
+		It("cannot be restored while its upload is processing", func() {
+			setup()
+			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-c", body(30))).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-c")).To(Succeed())
+
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", true)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+			key := n.ID + node.RevisionIDDelimiter + strings.TrimPrefix(revs[0], n.InternalPath()+node.RevisionIDDelimiter)
+
+			_, err = env.Fs.RestoreRevision(env.Ctx, ref, key)
+			_, processing := err.(errtypes.IsResourceProcessing)
+			Expect(processing).To(BeTrue(), "got %v", err)
+			Expect(blobID()).To(Equal("session-c"))
+		})
+	})
+
+	Context("a step failing after the rollback restored the node", func() {
+		var nodeDir string
+		JustBeforeEach(func() {
+			env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		})
+		AfterEach(func() {
+			if nodeDir != "" {
+				_ = os.Chmod(nodeDir, 0700)
+			}
+		})
+		commit := func(id string, size int64) {
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: size})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+		}
+		prepare := func(id string, size int64, existed bool) storage.RollbackInfo {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: size})
+			Expect(err).ToNot(HaveOccurred())
+			return storage.RollbackInfo{NodeExisted: existed, SizeDiff: res.SizeDiff}
+		}
+		// the revision files live next to the node, so a read-only directory makes
+		// removing the restored revision fail after the node was restored
+		failRevisionRemoval := func() {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			nodeDir = filepath.Dir(n.InternalPath())
+			Expect(os.Chmod(nodeDir, 0500)).To(Succeed())
+		}
+		allowRevisionRemoval := func() {
+			Expect(os.Chmod(nodeDir, 0700)).To(Succeed())
+		}
+		revisionBlobs := func() []string {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			var blobs []string
+			for _, id := range []string{"session-a", "session-b", "session-c"} {
+				revs, err := n.RevisionsWithBlobID(env.Ctx, id, false)
+				Expect(err).ToNot(HaveOccurred())
+				for range revs {
+					blobs = append(blobs, id)
+				}
+			}
+			return blobs
+		}
+
+		It("still reverts the folder size", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			prepare("session-a", 10, false)
+			commit("session-a", 10)
+			base := dirSize()
+			infoB := prepare("session-b", 20, true)
+
+			failRevisionRemoval()
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", infoB)).To(Succeed())
+			allowRevisionRemoval()
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-b")).To(Succeed())
+			// a redelivered rollback changes nothing
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", infoB)).To(Succeed())
+
+			Expect(blobID()).To(Equal("session-a"))
+			Expect(dirSize()).To(Equal(base))
+		})
+
+		It("does not restore the leftover revision of an upload still processing", func() {
+			_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+			Expect(err).ToNot(HaveOccurred())
+			prepare("session-a", 10, false)
+			commit("session-a", 10)
+			base := dirSize()
+			infoB := prepare("session-b", 20, true)
+			infoC := prepare("session-c", 30, true)
+
+			// restores session-b's revision, but cannot remove it
+			failRevisionRemoval()
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", infoC)).To(Succeed())
+			allowRevisionRemoval()
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-c")).To(Succeed())
+			Expect(blobID()).To(Equal("session-b"))
+
+			Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", infoB)).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-b")).To(Succeed())
+
+			Expect(blobID()).To(Equal("session-a"))
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+			Expect(revisionBlobs()).ToNot(ContainElement("session-b"))
+			Expect(dirSize()).To(Equal(base))
+		})
+	})
+
+	// PrepareUpload failed between creating the revision file and copying metadata into it
+	It("skips a revision without metadata", func() {
+		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		res, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		empty := n.InternalPath() + node.RevisionIDDelimiter + time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+		Expect(os.WriteFile(empty, nil, 0600)).To(Succeed())
+
+		Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff})).To(Succeed())
+		Expect(blobID()).To(Equal("session-a"))
+		_, err = os.Stat(empty)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("checks the commit's blob is still referenced only once it holds the node's metadata lock", func() {
+		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		revs, err := n.RevisionsWithBlobID(env.Ctx, "session-a", false)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(HaveLen(1))
+		lock, err := lockedfile.OpenFile(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)
+		Expect(err).ToNot(HaveOccurred())
+
+		done := make(chan error, 1)
+		go func() {
+			done <- env.Fs.CommitUpload(env.Ctx, ref, "session-a", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})
+		}()
+		Consistently(done, "200ms").ShouldNot(Receive())
+		// session-a is rolled back while its commit waits, which drops its revision
+		Expect(os.RemoveAll(revs[0])).To(Succeed())
+		Expect(env.Lookup.MetadataBackend().Purge(env.Ctx, revs[0])).To(Succeed())
+		Expect(lock.Close()).To(Succeed())
+
+		var commitErr error
+		Eventually(done, "5s").Should(Receive(&commitErr))
+		_, aborted := commitErr.(errtypes.IsAborted)
+		Expect(aborted).To(BeTrue(), "got %v", commitErr)
+		env.Blobstore.AssertNotCalled(GinkgoT(), "UploadFromReader", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	It("does not let a revision inherit stale metadata left at its path", func() {
+		env.Cleanup()
+		var err error
+		env, err = helpers.NewTestEnv(messagepackConfig)
+		Expect(err).ToNot(HaveOccurred())
+		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
+			Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true, ListFileVersions: true}, nil)
+		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		ref.ResourceId = env.SpaceRootRes
+
+		mtime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10, MTime: mtime})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-a", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})).To(Succeed())
+
+		// metadata a failed purge left where session-b's revision will be created
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		stale := n.InternalPath() + node.RevisionIDDelimiter + mtime.Format(time.RFC3339Nano)
+		Expect(os.WriteFile(stale, nil, 0600)).To(Succeed())
+		Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, stale, map[string][]byte{
+			prefixes.StatusPrefix: []byte(node.ProcessingStatus + "session-gone"),
+		}, true)).To(Succeed())
+		Expect(os.Remove(stale)).To(Succeed())
+
+		res, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff})).To(Succeed())
+		Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-b")).To(Succeed())
+
+		Expect(blobID()).To(Equal("session-a"))
+		n, err = env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
+	})
+
+	It("decides ownership only once it holds the node's metadata lock", func() {
+		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		res, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		lock, err := lockedfile.OpenFile(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)
+		Expect(err).ToNot(HaveOccurred())
+
+		done := make(chan error, 1)
+		go func() {
+			done <- env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff})
+		}()
+		Consistently(done, "200ms").ShouldNot(Receive())
+		// another upload takes the node over while the rollback waits
+		Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, n.InternalPath(), map[string][]byte{
+			prefixes.BlobIDAttr:   []byte("session-x"),
+			prefixes.StatusPrefix: []byte(node.ProcessingStatus + "session-x"),
+		}, false)).To(Succeed())
+		Expect(lock.Close()).To(Succeed())
+		Eventually(done, "5s").Should(Receive(BeNil()))
+		Expect(blobID()).To(Equal("session-x"))
+	})
+
+	It("does not treat an unreadable revision as a superseded upload", func() {
+		// messagepack, so the revision's metadata is a file that can be corrupted
+		env.Cleanup()
+		var err error
+		env, err = helpers.NewTestEnv(messagepackConfig)
+		Expect(err).ToNot(HaveOccurred())
+		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
+			Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true, ListFileVersions: true}, nil)
+		ref.ResourceId = env.SpaceRootRes
+		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+		_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		// a second revision whose metadata cannot be decoded, written past the
+		// metadata cache
+		broken := n.InternalPath() + node.RevisionIDDelimiter + time.Now().UTC().Format(time.RFC3339Nano)
+		Expect(os.WriteFile(broken, nil, 0600)).To(Succeed())
+		Expect(os.WriteFile(broken+".mpk", []byte("not messagepack"), 0600)).To(Succeed())
+
+		err = env.Fs.CommitUpload(env.Ctx, ref, "session-a", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 10})
+		Expect(err).To(HaveOccurred())
+		_, aborted := err.(errtypes.IsAborted)
+		Expect(aborted).To(BeFalse())
+
+		// but it does not block the upload that owns the node
+		Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-b", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: 20})).To(Succeed())
+		n.ResetXattrsCache()
+		Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
 	})
 
 	Context("new node (NodeExists=false)", func() {
