@@ -56,6 +56,8 @@ func TestDetect(t *testing.T) {
 
 		// Non-image formats (sanity checks)
 		{"pdf", false, "doc.pdf", "application/pdf"},
+		{"dcm", false, "scan.dcm", "application/dicom"},
+		{"dcm-upper", false, "SCAN.DCM", "application/dicom"},
 		{"mp4", false, "video.mp4", "video/mp4"},
 		{"unknown", false, "file.xyz123", "application/octet-stream"},
 	}
