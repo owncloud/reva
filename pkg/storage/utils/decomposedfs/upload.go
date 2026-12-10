@@ -359,8 +359,11 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 				if err != nil {
 					return nil, err
 				}
-				if err := fs.tp.DeleteBlob(&node.Node{BlobID: blobID, SpaceID: n.SpaceID}); err != nil {
-					return nil, err
+				// a restore that failed to remove its revision leaves one sharing the node's blob
+				if blobID != old.BlobID {
+					if err := fs.tp.DeleteBlob(&node.Node{BlobID: blobID, SpaceID: n.SpaceID}); err != nil {
+						return nil, err
+					}
 				}
 				f2, err := os.Create(versionPath)
 				if err != nil {
@@ -377,14 +380,16 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 			}
 
 			if err := fs.lu.CopyMetadataWithSourceLock(ctx, targetPath, versionPath, func(attributeName string, value []byte) ([]byte, bool) {
+				if attributeName == prefixes.StatusPrefix {
+					// a version still in postprocessing stays marked, so restoring it
+					// keeps it hidden until its upload finishes
+					return value, node.OwnProcessingMark([]byte(old.BlobID), value) != nil
+				}
 				return value, strings.HasPrefix(attributeName, prefixes.ChecksumPrefix) ||
 					attributeName == prefixes.TypeAttr ||
 					attributeName == prefixes.BlobIDAttr ||
 					attributeName == prefixes.BlobsizeAttr ||
-					attributeName == prefixes.MTimeAttr ||
-					// a version still in postprocessing stays marked, so restoring it
-					// keeps it hidden until its upload finishes
-					attributeName == prefixes.StatusPrefix
+					attributeName == prefixes.MTimeAttr
 			}, f, true); err != nil {
 				return nil, err
 			}

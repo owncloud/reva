@@ -334,6 +334,52 @@ var _ = Describe("PrepareUpload", func() {
 			Expect(len(revisions)).To(BeNumerically(">=", 1))
 		})
 
+		// a restore whose revision removal failed leaves a revision at the node's mtime
+		// that references the node's own blob
+		It("keeps the node's blob when reclaiming a revision that references it", func() {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			mtime := time.Now().UTC().Format(time.RFC3339Nano)
+			attrs := node.Attributes{
+				prefixes.BlobIDAttr:                 []byte("live-blob"),
+				prefixes.BlobsizeAttr:               []byte("10"),
+				prefixes.MTimeAttr:                  []byte(mtime),
+				prefixes.ChecksumPrefix + "md5":     []byte("md5"),
+				prefixes.ChecksumPrefix + "sha1":    []byte("sha1"),
+				prefixes.ChecksumPrefix + "adler32": []byte("adler32"),
+			}
+			Expect(n.SetXattrsWithContext(env.Ctx, attrs, true)).To(Succeed())
+			leftover := n.InternalPath() + node.RevisionIDDelimiter + mtime
+			Expect(os.WriteFile(leftover, nil, 0600)).To(Succeed())
+			Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, leftover, attrs, false)).To(Succeed())
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(d *node.Node) bool {
+				return d.BlobID == "live-blob"
+			}))
+		})
+
+		// only the mark of the captured version's own upload is ever cleared on a revision
+		It("does not copy a mark of another upload onto the revision", func() {
+			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-1", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.SetXattrString(env.Ctx, prefixes.StatusPrefix, node.ProcessingStatus)).To(Succeed())
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-1", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+			_, err = env.Lookup.MetadataBackend().Get(env.Ctx, revs[0], prefixes.StatusPrefix)
+			Expect(err).To(HaveOccurred(), "the revision should carry no processing mark")
+		})
+
 		It("marks the node as processing for the new session", func() {
 			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-1", storage.UploadInfo{NodeExisted: false, Size: 10})
 			Expect(err).ToNot(HaveOccurred())

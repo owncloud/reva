@@ -240,7 +240,8 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 		return nil, errtypes.ResourceProcessing(ref.String())
 	}
 	// a version whose upload is still in postprocessing has no blob yet
-	if status, err := fs.lu.MetadataBackend().Get(ctx, fs.lu.InternalPath(spaceID, revisionKey), prefixes.StatusPrefix); err == nil && strings.HasPrefix(string(status), node.ProcessingStatus) {
+	if attrs, err := fs.lu.MetadataBackend().All(ctx, fs.lu.InternalPath(spaceID, revisionKey)); err == nil &&
+		node.OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]) != nil {
 		return nil, errtypes.ResourceProcessing(ref.String())
 	}
 

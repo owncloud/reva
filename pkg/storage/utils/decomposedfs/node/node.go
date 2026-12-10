@@ -1265,6 +1265,15 @@ func (n *Node) IsProcessing(ctx context.Context) bool {
 	return err == nil && strings.HasPrefix(v, ProcessingStatus)
 }
 
+// OwnProcessingMark returns status if it is the mark of the upload that wrote
+// blobID, the only mark a revision keeps, and nil otherwise.
+func OwnProcessingMark(blobID, status []byte) []byte {
+	if len(blobID) == 0 || string(status) != ProcessingStatus+string(blobID) {
+		return nil
+	}
+	return status
+}
+
 // ProcessingID returns the latest upload session id
 func (n *Node) ProcessingID(ctx context.Context) (string, error) {
 	v, err := n.XattrString(ctx, prefixes.StatusPrefix)
@@ -1467,6 +1476,7 @@ func (n *Node) RevisionsWithBlobID(ctx context.Context, blobID string, processin
 		return nil, err
 	}
 	var matches []string
+	var readErr error
 	for _, rev := range revisions {
 		if strings.HasSuffix(rev, ".mpk") || strings.HasSuffix(rev, ".mlock") {
 			continue
@@ -1480,7 +1490,11 @@ func (n *Node) RevisionsWithBlobID(ctx context.Context, blobID string, processin
 				appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not read revision, skipping it")
 				continue
 			}
-			return nil, fmt.Errorf("could not read revision %s: %w", rev, err)
+			// a match elsewhere still proves the blob is referenced
+			if readErr == nil {
+				readErr = fmt.Errorf("could not read revision %s: %w", rev, err)
+			}
+			continue
 		}
 		if string(attrs[prefixes.BlobIDAttr]) != blobID {
 			continue
@@ -1489,6 +1503,9 @@ func (n *Node) RevisionsWithBlobID(ctx context.Context, blobID string, processin
 			continue
 		}
 		matches = append(matches, rev)
+	}
+	if len(matches) == 0 && readErr != nil {
+		return nil, readErr
 	}
 	return matches, nil
 }
@@ -1556,7 +1573,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		}
 		restore := Attributes{
 			// empty if the version was not processing, in the same write as the blob
-			prefixes.StatusPrefix: attrs[prefixes.StatusPrefix],
+			prefixes.StatusPrefix: OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]),
 		}
 		for name, value := range attrs {
 			if strings.HasPrefix(name, prefixes.ChecksumPrefix) ||
