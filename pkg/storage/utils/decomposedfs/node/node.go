@@ -1583,9 +1583,10 @@ func (n *Node) Revisions(ctx context.Context) ([]string, error) {
 
 // revisionsNewestFirst returns the node's revisions, the last captured first. The
 // revision name is the replaced version's mtime, which the client sets, so it only
-// orders revisions without a capture number. Code without the number creates such
-// revisions also after numbered ones, during a rolling update, so if the newest by
-// name is one of them, all are ordered by name, as before the number existed.
+// orders revisions without a capture number, which predate those with one. The
+// exception is a rolling update: a pod still on code without the number captures
+// unnumbered revisions after numbered ones, and a rollback on an updated pod ranks
+// them below. Nothing on disk tells such a revision from one made before the update.
 func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	revPrefix := n.InternalPath() + RevisionIDDelimiter
 	paths, err := filepath.Glob(revPrefix + "*")
@@ -1613,20 +1614,8 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 		}
 		revisions = append(revisions, revision{rev, seq, date})
 	}
-	newest := 0
-	for i, r := range revisions {
-		if r.date.After(revisions[newest].date) {
-			newest = i
-		}
-	}
-	// a revision without metadata, left by a failed PrepareUpload, has no number either
-	byName := false
-	if len(revisions) > 0 && revisions[newest].seq == 0 {
-		_, err := n.lu.MetadataBackend().Get(ctx, revisions[newest].path, prefixes.BlobIDAttr)
-		byName = err == nil
-	}
 	sort.Slice(revisions, func(i, j int) bool {
-		if !byName && revisions[i].seq != revisions[j].seq {
+		if revisions[i].seq != revisions[j].seq {
 			return revisions[i].seq > revisions[j].seq
 		}
 		return revisions[i].date.After(revisions[j].date)

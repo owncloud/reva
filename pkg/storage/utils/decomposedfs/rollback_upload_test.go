@@ -525,14 +525,14 @@ var _ = Describe("RollbackUpload", func() {
 		Expect(os.IsNotExist(err)).To(BeTrue())
 	})
 
-	// During a rolling update a pod on the old code captures a version without a
-	// number after one with a number, and does not count it on the node.
-	It("restores the version an unnumbered revision captured after a numbered one", func() {
+	// A revision from before capture numbers, named after a newer mtime than the
+	// version that replaced it, must not outrank the one captured after the upgrade.
+	It("restores the version captured last next to an older unnumbered revision", func() {
 		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
 		Expect(err).ToNot(HaveOccurred())
-		upload := func(id string, existed bool, size int64) *storage.PrepareUploadResult {
-			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: size})
+		upload := func(id string, existed bool, size int64, mtime time.Time) *storage.PrepareUploadResult {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: size, MTime: mtime})
 			Expect(err).ToNot(HaveOccurred())
 			return res
 		}
@@ -540,19 +540,20 @@ var _ = Describe("RollbackUpload", func() {
 			Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: size})).To(Succeed())
 			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
 		}
-		upload("session-a", false, 10)
+		upload("session-a", false, 10, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC))
 		settle("session-a", 10)
-		upload("session-b", true, 20) // new pod: captures session-a as number 1
+		upload("session-b", true, 20, time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)) // captures session-a as 2020
 		settle("session-b", 20)
-		res := upload("session-c", true, 30) // old pod: captures session-b
 		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
 		Expect(err).ToNot(HaveOccurred())
-		revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", false)
+		// as if captured before the upgrade
+		revs, err := n.RevisionsWithBlobID(env.Ctx, "session-a", false)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(revs).To(HaveLen(1))
 		Expect(env.Lookup.MetadataBackend().Remove(env.Ctx, revs[0], prefixes.RevisionSeqAttr, true)).To(Succeed())
-		Expect(n.SetXattrString(env.Ctx, prefixes.RevisionSeqAttr, "1")).To(Succeed())
+		Expect(n.RemoveXattr(env.Ctx, prefixes.RevisionSeqAttr, true)).To(Succeed())
 
+		res := upload("session-c", true, 30, time.Time{}) // captures session-b as 2010, number 1
 		Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff})).To(Succeed())
 		Expect(blobID()).To(Equal("session-b"))
 	})
