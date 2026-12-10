@@ -525,6 +525,38 @@ var _ = Describe("RollbackUpload", func() {
 		Expect(os.IsNotExist(err)).To(BeTrue())
 	})
 
+	// During a rolling update a pod on the old code captures a version without a
+	// number after one with a number, and does not count it on the node.
+	It("restores the version an unnumbered revision captured after a numbered one", func() {
+		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		upload := func(id string, existed bool, size int64) *storage.PrepareUploadResult {
+			res, err := env.Fs.PrepareUpload(env.Ctx, ref, id, storage.UploadInfo{NodeExisted: existed, Size: size})
+			Expect(err).ToNot(HaveOccurred())
+			return res
+		}
+		settle := func(id string, size int64) {
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, id, storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: size})).To(Succeed())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, id)).To(Succeed())
+		}
+		upload("session-a", false, 10)
+		settle("session-a", 10)
+		upload("session-b", true, 20) // new pod: captures session-a as number 1
+		settle("session-b", 20)
+		res := upload("session-c", true, 30) // old pod: captures session-b
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", false)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(HaveLen(1))
+		Expect(env.Lookup.MetadataBackend().Remove(env.Ctx, revs[0], prefixes.RevisionSeqAttr, true)).To(Succeed())
+		Expect(n.SetXattrString(env.Ctx, prefixes.RevisionSeqAttr, "1")).To(Succeed())
+
+		Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-c", storage.RollbackInfo{NodeExisted: true, SizeDiff: res.SizeDiff})).To(Succeed())
+		Expect(blobID()).To(Equal("session-b"))
+	})
+
 	It("checks the commit's blob is still referenced only once it holds the node's metadata lock", func() {
 		env.Blobstore.On("UploadFromReader", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
@@ -974,6 +1006,28 @@ var _ = Describe("RollbackUpload", func() {
 			Expect(listed).To(HaveLen(1))
 		})
 
+		It("keeps the blob of a dropped revision while a kept one references it", func() {
+			prepare("session-b")
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-x", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+			attrs, err := env.Lookup.MetadataBackend().All(env.Ctx, revs[0])
+			Expect(err).ToNot(HaveOccurred())
+			delete(attrs, prefixes.TransientRevisionAttr)
+			// a kept revision of the same blob, e.g. one a revert failed to remove
+			kept := n.InternalPath() + node.RevisionIDDelimiter + time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+			Expect(os.WriteFile(kept, nil, 0600)).To(Succeed())
+			Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, kept, attrs, false)).To(Succeed())
+
+			Expect(env.Fs.CommitUpload(env.Ctx, ref, "session-b", storage.UploadSource{Body: io.NopCloser(strings.NewReader("")), Length: sizes["session-b"]})).To(Succeed())
+
+			_, err = os.Stat(kept)
+			Expect(err).ToNot(HaveOccurred())
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(b *node.Node) bool { return b.BlobID == "session-x" }))
+		})
+
 		DescribeTable("overlapping uploads end on the last committed version",
 			func(commitB, commitC, cFirst bool) {
 				base := dirSize() - uint64(sizes["session-x"])
@@ -1061,6 +1115,18 @@ var _ = Describe("RollbackUpload", func() {
 			// a new upload took over after the command found the node stale
 			Expect(os.MkdirAll(env.Options.UploadDirectory, 0700)).To(Succeed())
 			Expect(os.WriteFile(filepath.Join(env.Options.UploadDirectory, "session-b.info"), []byte("{}"), 0600)).To(Succeed())
+			revert(node_().ID)
+
+			Expect(blobID()).To(Equal("session-b"))
+			Expect(node_().IsProcessing(env.Ctx)).To(BeTrue())
+		})
+
+		It("leaves the upload alone when its session cannot be checked", func() {
+			prepare("session-b", 20)
+			// a file in place of the upload directory fails the stat with ENOTDIR, standing
+			// in for an I/O error, timeout or permission error
+			Expect(os.RemoveAll(env.Options.UploadDirectory)).To(Succeed())
+			Expect(os.WriteFile(env.Options.UploadDirectory, nil, 0600)).To(Succeed())
 			revert(node_().ID)
 
 			Expect(blobID()).To(Equal("session-b"))
