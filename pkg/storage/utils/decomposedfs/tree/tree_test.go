@@ -354,6 +354,10 @@ var _ = Describe("Tree", func() {
 				revisionSideFiles []string
 				// add an older revision without metadata, for example a leftover of a crash
 				addBrokenRevision bool
+				// make the blobstore fail to delete the blob of the node
+				failNodeBlobDelete bool
+				// remove the metadata file of the trashed node, the metadata cache still has the attributes
+				removeTrashedMetadataFile bool
 			)
 
 			BeforeEach(func() {
@@ -364,11 +368,11 @@ var _ = Describe("Tree", func() {
 				}
 				revisionSideFiles = nil
 				addBrokenRevision = false
+				failNodeBlobDelete = false
+				removeTrashedMetadataFile = false
 			})
 
 			JustBeforeEach(func() {
-				env.Blobstore.On("Delete", mock.Anything).Return(nil)
-
 				var err error
 				n, err = env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
 					ResourceId: env.SpaceRootRes,
@@ -376,6 +380,14 @@ var _ = Describe("Tree", func() {
 				})
 				Expect(err).ToNot(HaveOccurred())
 				Expect(n.Exists).To(BeTrue())
+
+				if failNodeBlobDelete {
+					// register it before the generic expectation: the mock uses the first match
+					env.Blobstore.On("Delete", mock.MatchedBy(func(bn *node.Node) bool {
+						return bn.BlobID == n.BlobID
+					})).Return(errtypes.InternalError("blobstore is not available"))
+				}
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
 
 				revisionPath = n.InternalPath() + node.RevisionIDDelimiter + "2026-11-10T08:43:15.41023Z"
 				Expect(os.WriteFile(revisionPath, []byte{}, 0600)).To(Succeed())
@@ -392,6 +404,13 @@ var _ = Describe("Tree", func() {
 				}
 
 				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				if removeTrashedMetadataFile {
+					metadataFiles, err := filepath.Glob(n.InternalPath() + node.TrashIDDelimiter + "*.mpk")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(metadataFiles).To(HaveLen(1))
+					Expect(os.Remove(metadataFiles[0])).To(Succeed())
+				}
 
 				_, purgeFunc, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
 				Expect(err).ToNot(HaveOccurred())
@@ -440,6 +459,55 @@ var _ = Describe("Tree", func() {
 					}))
 				})
 			})
+
+			Context("when the blobstore fails to delete the blob of the node", func() {
+				BeforeEach(func() {
+					failNodeBlobDelete = true
+				})
+
+				It("leaves no files of the node behind", func() {
+					leftovers, err := filepath.Glob(n.InternalPath() + "*")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(leftovers).To(BeEmpty())
+				})
+
+				It("deletes the blob of the revision", func() {
+					env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(bn *node.Node) bool {
+						return bn.BlobID == revisionBlobID
+					}))
+				})
+
+				It("removes the item from the trash bin", func() {
+					_, _, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
+					Expect(err).To(HaveOccurred())
+				})
+			})
+
+			// The xattrs backend stores the metadata in the node file, so it has no metadata file that can be missing.
+			if backend == "messagepack" {
+				Context("when the metadata file of the trashed node is missing", func() {
+					BeforeEach(func() {
+						removeTrashedMetadataFile = true
+					})
+
+					It("leaves no files of the node behind", func() {
+						leftovers, err := filepath.Glob(n.InternalPath() + "*")
+						Expect(err).ToNot(HaveOccurred())
+						Expect(leftovers).To(BeEmpty())
+					})
+
+					It("deletes the blob of the revision", func() {
+						env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(bn *node.Node) bool {
+							return bn.BlobID == revisionBlobID
+						}))
+					})
+
+					It("removes the item from the trash bin", func() {
+						_, _, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
+						Expect(err).To(HaveOccurred())
+					})
+				})
+			}
 		})
 
 		Context("with a directory that contains a file with a revision and the "+backend+" metadata backend", func() {
