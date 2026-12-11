@@ -259,6 +259,7 @@ func (b XattrsBackend) Purge(ctx context.Context, path string) error {
 		}
 	}
 
+	// Keep the lock file: the caller can hold the lock. tree.removeNode removes it.
 	return b.metaCache.RemoveMetadata(b.cacheKey(path))
 }
 

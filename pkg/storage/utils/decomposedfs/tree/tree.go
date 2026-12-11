@@ -764,6 +764,11 @@ func releaseNewNodeLock(ctx context.Context, n *node.Node, unlock metadata.Unloc
 func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.Node) error {
 	logger := appctx.GetLogger(ctx)
 
+	// Delete does not rename the revisions and the metadata lock file.
+	// Get their paths before the trash suffix is added to the ID.
+	originalPath := n.InternalPath()
+	revisionPrefix := originalPath + node.RevisionIDDelimiter
+
 	if timeSuffix != "" {
 		n.ID = n.ID + node.TrashIDDelimiter + timeSuffix
 	}
@@ -787,51 +792,104 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		return err
 	}
 
-	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil {
+	// The node file is already gone. Do not stop the purge on an error, or the trash item breaks.
+	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(path)).Msg("error purging node metadata")
-		return err
+	}
+
+	// Purge keeps the metadata lock file, and Delete keeps it at the original path. The node is gone now, so remove it.
+	// Do not stop the purge on an error: the node and its metadata are already removed.
+	// Take the lock first: a request can still hold it. The unlock function removes the lock file.
+	lockedPaths := []string{path}
+	if originalPath != path {
+		lockedPaths = append(lockedPaths, originalPath)
+	}
+	for _, p := range lockedPaths {
+		lockPath := t.lookup.MetadataBackend().LockfilePath(p)
+		unlock, err := t.lookup.MetadataBackend().Lock(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			// the directory of the node is gone, so it has no lock file
+			continue
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("path", lockPath).Msg("error locking metadata lock file")
+			continue
+		}
+		if err := unlock(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("path", lockPath).Msg("error removing metadata lock file")
+		}
 	}
 
 	// delete blob from blobstore
+	// Do not stop the purge on an error: a retry cannot find the removed node, so the blob stays in any case.
 	if n.BlobID != "" {
 		if err := t.DeleteBlob(n); err != nil {
-			logger.Error().Err(err).Str("blobID", n.BlobID).Msg("error purging nodes blob")
-			return err
+			logger.Error().Err(err).Str("blobID", n.BlobID).Msg("error purging nodes blob, the blob stays")
 		}
 	}
 
 	// delete revisions
-	revs, err := filepath.Glob(n.InternalPath() + node.RevisionIDDelimiter + "*")
+	revs, err := filepath.Glob(revisionPrefix + "*")
 	if err != nil {
-		logger.Error().Err(err).Str("path", n.InternalPath()+node.RevisionIDDelimiter+"*").Msg("glob failed badly")
-		return err
+		// The node is already gone. Do not stop the purge, or the trash item breaks.
+		logger.Error().Err(err).Str("path", revisionPrefix+"*").Msg("glob failed badly, the revisions stay")
+		return nil
 	}
+	// The node is already gone. Do not stop on an error, or the trash item breaks
+	// and the remaining revisions stay on the disk.
+	var sideFiles []string
+	// a revision that stays keeps its side files: without its metadata the blob is lost
+	keptRevisions := map[string]bool{}
 	for _, rev := range revs {
-		if t.lookup.MetadataBackend().IsMetaFile(rev) {
+		if !isRevision(rev) {
+			sideFiles = append(sideFiles, rev)
 			continue
 		}
 
 		bID, _, err := t.lookup.ReadBlobIDAndSizeAttr(ctx, rev, nil)
 		if err != nil {
-			logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute")
-			return err
+			logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute, the revision blob stays")
 		}
 
 		if err := utils.RemoveItem(rev); err != nil {
 			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
-			return err
+			keptRevisions[rev] = true
+			continue
+		}
+
+		if err := t.lookup.MetadataBackend().Purge(ctx, rev); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("revision", rev).Msg("error purging revision metadata")
 		}
 
 		if bID != "" {
 			if err := t.DeleteBlob(&node.Node{SpaceID: n.SpaceID, BlobID: bID}); err != nil {
 				logger.Error().Err(err).Str("revision", rev).Str("blobID", bID).Msg("error removing revision node blob")
-				return err
 			}
 		}
+	}
 
+	// The node is gone, so the side files of its revisions are orphans. Purge can already have removed some of them.
+	for _, f := range sideFiles {
+		if keptRevisions[strings.TrimSuffix(f, filepath.Ext(f))] {
+			continue
+		}
+		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("path", f).Msg("error removing revision side file")
+		}
 	}
 
 	return nil
+}
+
+// isRevision reports if the path is a revision. Side files of a revision, for example
+// metadata or lock files, do not have a valid time after the revision delimiter.
+func isRevision(path string) bool {
+	parts := strings.SplitN(filepath.Base(path), node.RevisionIDDelimiter, 2)
+	if len(parts) != 2 {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, parts[1])
+	return err == nil
 }
 
 // Propagate propagates changes to the root of the tree
