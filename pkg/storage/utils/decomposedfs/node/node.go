@@ -1418,50 +1418,6 @@ func (n *Node) SetDTime(ctx context.Context, t *time.Time) (err error) {
 	return n.lu.TimeManager().SetDTime(ctx, n, t)
 }
 
-// RevertCurrentRevision reverts an upload by either deleting the node or restoring the latest version
-func (n *Node) RevertCurrentRevision(ctx context.Context, unmarkProcessing bool) error {
-	versionPath, err := n.getLatestRevision(ctx)
-	if err != nil {
-		return err
-	}
-
-	if versionPath == "" {
-		// there is no revision - delete the node
-		if err := n.Purge(ctx); err != nil {
-			appctx.GetLogger(ctx).Info().Str("nodepath", n.InternalPath()).Err(err).Msg("error purging node")
-			return err
-		}
-		return nil
-	}
-
-	if err := n.lu.CopyMetadata(ctx, versionPath, n.InternalPath(), func(attributeName string, value []byte) (newValue []byte, copy bool) {
-		return value, strings.HasPrefix(attributeName, prefixes.ChecksumPrefix) ||
-			attributeName == prefixes.TypeAttr ||
-			attributeName == prefixes.BlobIDAttr ||
-			attributeName == prefixes.BlobsizeAttr ||
-			attributeName == prefixes.MTimeAttr
-	}, true); err != nil {
-		appctx.GetLogger(ctx).Info().Str("versionpath", versionPath).Str("nodepath", n.InternalPath()).Err(err).Msg("renaming version node failed")
-		return err
-	}
-
-	if err := os.RemoveAll(versionPath); err != nil {
-		appctx.GetLogger(ctx).Info().Str("versionpath", versionPath).Str("nodepath", n.InternalPath()).Err(err).Msg("error removing version")
-		return err
-	}
-
-	if unmarkProcessing {
-		if uploadid, err := n.ProcessingID(ctx); err == nil {
-			if err := n.UnmarkProcessing(ctx, uploadid); err != nil {
-				appctx.GetLogger(ctx).Info().Str("path", n.InternalPath()).Err(err).Msg("unmarking processing failed")
-				return err
-			}
-		}
-	}
-	return nil
-
-}
-
 // RevisionsWithBlobID returns the paths of the node's revisions that reference blobID.
 // With processingOnly it returns only those still marked as processing for blobID,
 // i.e. revisions captured while that upload's blob was not written yet, and skips
@@ -1521,7 +1477,7 @@ func (n *Node) RemoveProcessingRevisions(ctx context.Context, sessionID string) 
 		return err
 	}
 	for _, rev := range revisions {
-		if err := n.removeRevision(ctx, rev); err != nil {
+		if err := n.RemoveRevision(ctx, rev); err != nil {
 			return err
 		}
 	}
@@ -1566,7 +1522,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		if _, ok := attrs[prefixes.BlobIDAttr]; !ok {
 			// a revision PrepareUpload created but failed to copy metadata into
 			appctx.GetLogger(ctx).Error().Str("revision", rev).Msg("revision has no blob id, removing it")
-			if err := n.removeRevision(ctx, rev); err != nil {
+			if err := n.RemoveRevision(ctx, rev); err != nil {
 				return 0, err
 			}
 			continue
@@ -1591,7 +1547,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		if err := n.SetXattrsWithContext(ctx, restore, false); err != nil {
 			return 0, err
 		}
-		if err := n.removeRevision(ctx, rev); err != nil {
+		if err := n.RemoveRevision(ctx, rev); err != nil {
 			appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not remove restored revision")
 		}
 		return size, nil
@@ -1599,7 +1555,38 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 	return 0, n.Purge(ctx)
 }
 
-// revisionsNewestFirst returns the node's revisions, the newest first.
+// NextRevisionSeq returns the capture number for a revision about to be created from
+// the node, one more than the last one given out. The caller must hold the node's
+// metadata lock and store the number on the node and the revision.
+func (n *Node) NextRevisionSeq(ctx context.Context) (int64, error) {
+	seq, err := n.revisionSeq(ctx, n.InternalPath())
+	return seq + 1, err
+}
+
+// revisionSeq reads the capture number at path, 0 if it has none, as revisions
+// created before the number existed.
+func (n *Node) revisionSeq(ctx context.Context, path string) (int64, error) {
+	v, err := n.lu.MetadataBackend().Get(ctx, path, prefixes.RevisionSeqAttr)
+	switch {
+	case metadata.IsAttrUnset(err):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	}
+	return strconv.ParseInt(string(v), 10, 64)
+}
+
+// Revisions returns the paths of the node's revisions, the last captured first.
+func (n *Node) Revisions(ctx context.Context) ([]string, error) {
+	return n.revisionsNewestFirst(ctx)
+}
+
+// revisionsNewestFirst returns the node's revisions, the last captured first. The
+// revision name is the replaced version's mtime, which the client sets, so it only
+// orders revisions without a capture number, which predate those with one. The
+// exception is a rolling update: a pod still on code without the number captures
+// unnumbered revisions after numbered ones, and a rollback on an updated pod ranks
+// them below. Nothing on disk tells such a revision from one made before the update.
 func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	revPrefix := n.InternalPath() + RevisionIDDelimiter
 	paths, err := filepath.Glob(revPrefix + "*")
@@ -1608,6 +1595,7 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	}
 	type revision struct {
 		path string
+		seq  int64
 		date time.Time
 	}
 	revisions := make([]revision, 0, len(paths))
@@ -1620,9 +1608,18 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 			appctx.GetLogger(ctx).Error().Str("revision", rev).Err(err).Msg("error parsing revision date")
 			continue
 		}
-		revisions = append(revisions, revision{rev, date})
+		seq, err := n.revisionSeq(ctx, rev)
+		if err != nil {
+			appctx.GetLogger(ctx).Error().Str("revision", rev).Err(err).Msg("could not read revision capture number")
+		}
+		revisions = append(revisions, revision{rev, seq, date})
 	}
-	sort.Slice(revisions, func(i, j int) bool { return revisions[i].date.After(revisions[j].date) })
+	sort.Slice(revisions, func(i, j int) bool {
+		if revisions[i].seq != revisions[j].seq {
+			return revisions[i].seq > revisions[j].seq
+		}
+		return revisions[i].date.After(revisions[j].date)
+	})
 	sorted := make([]string, len(revisions))
 	for i, r := range revisions {
 		sorted[i] = r.path
@@ -1630,8 +1627,8 @@ func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
 	return sorted, nil
 }
 
-// removeRevision removes a revision and its metadata.
-func (n *Node) removeRevision(ctx context.Context, rev string) error {
+// RemoveRevision removes a revision and its metadata.
+func (n *Node) RemoveRevision(ctx context.Context, rev string) error {
 	// the revision before its metadata, so a failure never leaves a revision
 	// without metadata that a later restore would pick up
 	if err := os.RemoveAll(rev); err != nil {
@@ -1641,32 +1638,4 @@ func (n *Node) removeRevision(ctx context.Context, rev string) error {
 		return err
 	}
 	return nil
-}
-
-func (n *Node) getLatestRevision(ctx context.Context) (string, error) {
-	revPrefix := n.InternalPath() + RevisionIDDelimiter
-	revisions, err := filepath.Glob(revPrefix + "*")
-	if err != nil {
-		appctx.GetLogger(ctx).Error().Str("nodepath", n.InternalPath()).Err(err).Msg("error reading revisions")
-		return "", err
-	}
-
-	revPath, latest := "", time.Time{}
-	for _, rev := range revisions {
-		if strings.HasSuffix(rev, ".mpk") || strings.HasSuffix(rev, ".mlock") {
-			continue
-		}
-		revDate, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(rev, revPrefix))
-		if err != nil {
-			appctx.GetLogger(ctx).Error().Str("nodepath", n.InternalPath()).Err(err).Msg("error parsing revision date")
-			continue
-		}
-
-		appctx.GetLogger(ctx).Error().Str("nodepath", n.InternalPath()).Str("revPath", revPath).Interface("time", revDate).Err(err).Msg("error parsing revision date")
-		if revDate.After(latest) {
-			latest = revDate
-			revPath = rev
-		}
-	}
-	return revPath, nil
 }
