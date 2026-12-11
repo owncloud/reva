@@ -12,6 +12,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import signal
 import socket
@@ -36,6 +37,18 @@ LDAP_IMAGE = "osixia/openldap:1.3.0"
 REDIS_IMAGE = "redis:6-alpine"
 CEPH_IMAGE = "ceph/daemon"
 PHP_IMAGE = "owncloudci/php:8.4"
+
+# Packagist advisories against nesbot/carbon and predis/predis block every
+# version of ankitpokhrel/tus-php. These packages are test dependencies only.
+# The pinned test runner does not ignore these advisories, so the script adds
+# them to the composer.json file of the behat dependencies.
+BEHAT_IGNORED_ADVISORIES = [
+    "PKSA-4m8w-st5d-6d84",
+    "PKSA-f7y1-63y2-26n7",
+    "PKSA-csyb-yc4p-mnbs",
+    "PKSA-f9j7-4qg7-xnh7",
+    "PKSA-b567-hr8h-6y87",
+]
 
 # Revad configs per storage backend
 # Matches the exact configs from .drone.star for each storage type
@@ -259,6 +272,24 @@ def clone_test_repos():
                 cwd=str(testrunner_dir),
                 check=True,
             )
+
+    ignore_behat_advisories(testrunner_dir)
+
+
+def ignore_behat_advisories(testrunner_dir):
+    """Add the ignored advisories to the composer.json file of the behat dependencies."""
+    composer_file = testrunner_dir / "vendor-bin" / "behat" / "composer.json"
+    composer = json.loads(composer_file.read_text())
+    advisories = (
+        composer.setdefault("config", {})
+        .setdefault("policy", {})
+        .setdefault("advisories", {})
+    )
+    ignored = advisories.setdefault("ignore-id", [])
+    for advisory in BEHAT_IGNORED_ADVISORIES:
+        if advisory not in ignored:
+            ignored.append(advisory)
+    composer_file.write_text(json.dumps(composer, indent=2) + "\n")
 
 
 def run_acceptance_tests(storage, total_parts, run_part):
