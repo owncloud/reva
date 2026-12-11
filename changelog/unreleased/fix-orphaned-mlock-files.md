@@ -8,5 +8,5 @@ The decomposedfs left files on the disk when a user purged a file from the trash
 - The purge operation removes stale lock files of the revisions. It does not treat them as revisions.
 - An error after the purge removes the node file does not stop the purge. The purge logs the error and continues. Before, the trash item broke and the user could not purge or restore it.
 
-https://github.com/owncloud/reva/pull/849
+https://github.com/owncloud/reva/pull/899
 https://github.com/owncloud/ocis/issues/13476

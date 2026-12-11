@@ -276,6 +276,27 @@ var _ = Describe("Backend", func() {
 			})
 		})
 
+		Describe("Purge with a missing metadata file", func() {
+			var purgeErr error
+
+			JustBeforeEach(func() {
+				// a crash can leave the lock file without the metadata file
+				Expect(os.WriteFile(backend.LockfilePath(file), []byte{}, 0600)).To(Succeed())
+				Expect(backend.MetadataPath(file)).ToNot(BeAnExistingFile())
+
+				purgeErr = backend.Purge(context.Background(), file)
+			})
+
+			It("returns a not exist error", func() {
+				// callers ignore this error
+				Expect(purgeErr).To(MatchError(os.ErrNotExist))
+			})
+
+			It("removes the lock file", func() {
+				Expect(backend.LockfilePath(file)).ToNot(BeAnExistingFile())
+			})
+		})
+
 		Describe("IsMetaFile", func() {
 			It("returns true", func() {
 				Expect(backend.IsMetaFile("foo.mpk")).To(BeTrue())
