@@ -797,11 +797,25 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(path)).Msg("error purging node metadata")
 	}
 
-	// Delete keeps the metadata lock file at the original path. The node is gone now, so remove it.
+	// Purge keeps the metadata lock file, and Delete keeps it at the original path. The node is gone now, so remove it.
 	// Do not stop the purge on an error: the node and its metadata are already removed.
-	if timeSuffix != "" {
-		lockPath := t.lookup.MetadataBackend().LockfilePath(originalPath)
-		if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// Take the lock first: a request can still hold it. The unlock function removes the lock file.
+	lockedPaths := []string{path}
+	if originalPath != path {
+		lockedPaths = append(lockedPaths, originalPath)
+	}
+	for _, p := range lockedPaths {
+		lockPath := t.lookup.MetadataBackend().LockfilePath(p)
+		unlock, err := t.lookup.MetadataBackend().Lock(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			// the directory of the node is gone, so it has no lock file
+			continue
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("path", lockPath).Msg("error locking metadata lock file")
+			continue
+		}
+		if err := unlock(); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			logger.Error().Err(err).Str("path", lockPath).Msg("error removing metadata lock file")
 		}
 	}
@@ -817,12 +831,15 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 	// delete revisions
 	revs, err := filepath.Glob(revisionPrefix + "*")
 	if err != nil {
-		logger.Error().Err(err).Str("path", revisionPrefix+"*").Msg("glob failed badly")
-		return err
+		// The node is already gone. Do not stop the purge, or the trash item breaks.
+		logger.Error().Err(err).Str("path", revisionPrefix+"*").Msg("glob failed badly, the revisions stay")
+		return nil
 	}
 	// The node is already gone. Do not stop on an error, or the trash item breaks
 	// and the remaining revisions stay on the disk.
 	var sideFiles []string
+	// a revision that stays keeps its side files: without its metadata the blob is lost
+	keptRevisions := map[string]bool{}
 	for _, rev := range revs {
 		if !isRevision(rev) {
 			sideFiles = append(sideFiles, rev)
@@ -836,6 +853,7 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 
 		if err := utils.RemoveItem(rev); err != nil {
 			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
+			keptRevisions[rev] = true
 			continue
 		}
 
@@ -852,6 +870,9 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 
 	// The node is gone, so the side files of its revisions are orphans. Purge can already have removed some of them.
 	for _, f := range sideFiles {
+		if keptRevisions[strings.TrimSuffix(f, filepath.Ext(f))] {
+			continue
+		}
 		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			logger.Error().Err(err).Str("path", f).Msg("error removing revision side file")
 		}

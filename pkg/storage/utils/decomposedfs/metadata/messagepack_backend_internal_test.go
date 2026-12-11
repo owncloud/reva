@@ -88,3 +88,40 @@ func TestLoadAttributesToleratesCacheWriteFailure(t *testing.T) {
 		t.Fatalf("expected attribute value %q, got %q", "bar", string(got["foo"]))
 	}
 }
+
+// failingRemoveCache is a FileMetadataCache that fails to remove metadata,
+// simulating a dead NATS connection backing the metadata cache.
+type failingRemoveCache struct{ failingPushCache }
+
+func (failingRemoveCache) RemoveMetadata(_ string) error {
+	return errors.New("nats: connection closed")
+}
+
+// TestPurgeRemovesMetadataFileWhenCacheRemoveFails verifies that Purge removes
+// the metadata file even when the cache cannot remove the metadata. The caller
+// only logs the error, so a metadata file left behind stays on disk for good.
+// Regression test for OCISDEV-1658.
+func TestPurgeRemovesMetadataFileWhenCacheRemoveFails(t *testing.T) {
+	tmpdir, err := os.MkdirTemp(os.TempDir(), "MessagePackBackendInternalTest-")
+	if err != nil {
+		t.Fatalf("failed to create tmpdir: %v", err)
+	}
+	defer os.RemoveAll(tmpdir)
+
+	b := MessagePackBackend{
+		rootPath:  filepath.Clean(tmpdir),
+		metaCache: failingRemoveCache{},
+	}
+
+	file := filepath.Join(tmpdir, "file")
+	if err := os.WriteFile(b.MetadataPath(file), []byte{}, 0600); err != nil {
+		t.Fatalf("failed to write metadata file: %v", err)
+	}
+
+	if err := b.Purge(context.Background(), file); err == nil {
+		t.Fatalf("Purge did not return the cache error")
+	}
+	if _, err := os.Stat(b.MetadataPath(file)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Purge left the metadata file on disk: %v", err)
+	}
+}

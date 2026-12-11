@@ -22,12 +22,37 @@ import (
 	"context"
 	"os"
 	"path"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/owncloud/reva/v2/pkg/storage/cache"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata"
+	"github.com/rogpeppe/go-internal/lockedfile"
 )
+
+// expectPurgeKeepsHeldLock purges the file while it holds the lock, as RollbackUpload does.
+// A second lock must wait until the first lock is released.
+func expectPurgeKeepsHeldLock(backend metadata.Backend, file string) {
+	held, err := lockedfile.OpenFile(backend.LockfilePath(file), os.O_RDWR|os.O_CREATE, 0600)
+	Expect(err).ToNot(HaveOccurred())
+
+	Expect(backend.Purge(context.Background(), file)).To(Succeed())
+
+	acquired := make(chan *lockedfile.File, 1)
+	go func() {
+		f, err := lockedfile.OpenFile(backend.LockfilePath(file), os.O_RDWR|os.O_CREATE, 0600)
+		if err == nil {
+			acquired <- f
+		}
+	}()
+	Consistently(acquired, 200*time.Millisecond).ShouldNot(Receive(), "a second lock got the node while the first lock is held")
+
+	Expect(held.Close()).To(Succeed())
+	var second *lockedfile.File
+	Eventually(acquired).Should(Receive(&second))
+	Expect(second.Close()).To(Succeed())
+}
 
 var _ = Describe("Backend", func() {
 	var (
@@ -76,8 +101,19 @@ var _ = Describe("Backend", func() {
 				Expect(err).To(HaveOccurred())
 			})
 
-			It("removes the lock file", func() {
-				Expect(backend.LockfilePath(file)).ToNot(BeAnExistingFile())
+			It("keeps the lock file", func() {
+				// the caller can hold the lock, tree.removeNode removes the lock file
+				Expect(backend.LockfilePath(file)).To(BeAnExistingFile())
+			})
+		})
+
+		Describe("Purge while a caller holds the lock", func() {
+			It("keeps the lock", func() {
+				Expect(os.WriteFile(file, []byte{}, 0600)).To(Succeed())
+				err := backend.SetMultiple(context.Background(), file, map[string][]byte{"user.ocis.foo": []byte("bar")}, true)
+				Expect(err).ToNot(HaveOccurred())
+
+				expectPurgeKeepsHeldLock(backend, file)
 			})
 		})
 	})
@@ -271,8 +307,9 @@ var _ = Describe("Backend", func() {
 				Expect(backend.MetadataPath(file)).ToNot(BeAnExistingFile())
 			})
 
-			It("removes the lock file", func() {
-				Expect(backend.LockfilePath(file)).ToNot(BeAnExistingFile())
+			It("keeps the lock file", func() {
+				// the caller can hold the lock, tree.removeNode removes the lock file
+				Expect(backend.LockfilePath(file)).To(BeAnExistingFile())
 			})
 		})
 
@@ -292,8 +329,18 @@ var _ = Describe("Backend", func() {
 				Expect(purgeErr).To(MatchError(os.ErrNotExist))
 			})
 
-			It("removes the lock file", func() {
-				Expect(backend.LockfilePath(file)).ToNot(BeAnExistingFile())
+			It("keeps the lock file", func() {
+				// the caller can hold the lock, tree.removeNode removes the lock file
+				Expect(backend.LockfilePath(file)).To(BeAnExistingFile())
+			})
+		})
+
+		Describe("Purge while a caller holds the lock", func() {
+			It("keeps the lock", func() {
+				err := backend.SetMultiple(context.Background(), file, map[string][]byte{"foo": []byte("bar")}, true)
+				Expect(err).ToNot(HaveOccurred())
+
+				expectPurgeKeepsHeldLock(backend, file)
 			})
 		})
 

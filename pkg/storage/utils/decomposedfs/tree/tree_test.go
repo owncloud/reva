@@ -19,11 +19,13 @@
 package tree_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path"
 	"path/filepath"
+	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/google/uuid"
@@ -38,6 +40,7 @@ import (
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/tree"
 	"github.com/owncloud/reva/v2/pkg/store"
+	"github.com/rogpeppe/go-internal/lockedfile"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -358,6 +361,8 @@ var _ = Describe("Tree", func() {
 				failNodeBlobDelete bool
 				// remove the metadata file of the trashed node, the metadata cache still has the attributes
 				removeTrashedMetadataFile bool
+				// make the removal of the revision fail
+				failRevisionRemove bool
 			)
 
 			BeforeEach(func() {
@@ -370,6 +375,7 @@ var _ = Describe("Tree", func() {
 				addBrokenRevision = false
 				failNodeBlobDelete = false
 				removeTrashedMetadataFile = false
+				failRevisionRemove = false
 			})
 
 			JustBeforeEach(func() {
@@ -390,7 +396,15 @@ var _ = Describe("Tree", func() {
 				env.Blobstore.On("Delete", mock.Anything).Return(nil)
 
 				revisionPath = n.InternalPath() + node.RevisionIDDelimiter + "2026-11-10T08:43:15.41023Z"
-				Expect(os.WriteFile(revisionPath, []byte{}, 0600)).To(Succeed())
+				if failRevisionRemove {
+					// os.RemoveAll cannot remove a file in a read-only directory
+					locked := filepath.Join(revisionPath, "locked")
+					Expect(os.MkdirAll(locked, 0700)).To(Succeed())
+					Expect(os.WriteFile(filepath.Join(locked, "file"), []byte{}, 0600)).To(Succeed())
+					Expect(os.Chmod(locked, 0500)).To(Succeed())
+				} else {
+					Expect(os.WriteFile(revisionPath, []byte{}, 0600)).To(Succeed())
+				}
 				Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, revisionPath, map[string][]byte{
 					prefixes.BlobIDAttr:   []byte(revisionBlobID),
 					prefixes.BlobsizeAttr: []byte("3"),
@@ -485,6 +499,26 @@ var _ = Describe("Tree", func() {
 
 			// The xattrs backend stores the metadata in the node file, so it has no metadata file that can be missing.
 			if backend == "messagepack" {
+				Context("when the revision cannot be removed", func() {
+					BeforeEach(func() {
+						if os.Geteuid() == 0 {
+							Skip("root can remove a file in a read-only directory")
+						}
+						failRevisionRemove = true
+					})
+
+					AfterEach(func() {
+						// let the env cleanup remove the revision
+						_ = os.Chmod(filepath.Join(revisionPath, "locked"), 0700)
+					})
+
+					It("keeps the metadata file of the revision", func() {
+						// without the metadata the blob of the revision is lost
+						Expect(revisionPath).To(BeADirectory())
+						Expect(env.Lookup.MetadataBackend().MetadataPath(revisionPath)).To(BeAnExistingFile())
+					})
+				})
+
 				Context("when the metadata file of the trashed node is missing", func() {
 					BeforeEach(func() {
 						removeTrashedMetadataFile = true
@@ -508,6 +542,162 @@ var _ = Describe("Tree", func() {
 					})
 				})
 			}
+		})
+
+		Context("with a deleted file and the "+backend+" metadata backend", func() {
+			var (
+				n *node.Node
+			)
+
+			BeforeEach(func() {
+				envConfig = map[string]interface{}{
+					"metadata_backend": backend,
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+			})
+
+			JustBeforeEach(func() {
+				var err error
+				n, err = env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "dir1/file1",
+				})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(n.Exists).To(BeTrue())
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+			})
+
+			It("purges the item without an error log", func() {
+				var logs bytes.Buffer
+				logger := zerolog.New(&logs)
+				ctx := logger.WithContext(env.Ctx)
+
+				_, purgeFunc, err := t.PurgeRecycleItemFunc(ctx, n.SpaceRoot.ID, n.ID, "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(purgeFunc()).To(Succeed())
+
+				Expect(logs.String()).ToNot(ContainSubstring(`"level":"error"`))
+			})
+		})
+
+		Context("with a storage root that is not a valid glob pattern and the "+backend+" metadata backend", func() {
+			var (
+				n *node.Node
+			)
+
+			BeforeEach(func() {
+				parent, err := os.MkdirTemp(os.TempDir(), "reva-unit-tests-*")
+				Expect(err).ToNot(HaveOccurred())
+				DeferCleanup(func() { _ = os.RemoveAll(parent) })
+				// an unbalanced '[' makes filepath.Glob return ErrBadPattern
+				root := filepath.Join(parent, "root[")
+				Expect(os.MkdirAll(root, 0700)).To(Succeed())
+
+				envConfig = map[string]interface{}{
+					"root":             root,
+					"metadata_backend": backend,
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+			})
+
+			JustBeforeEach(func() {
+				var err error
+				n, err = env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "dir1/file1",
+				})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(n.Exists).To(BeTrue())
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+			})
+
+			It("removes the item from the trash bin", func() {
+				_, purgeFunc, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(purgeFunc()).To(Succeed())
+
+				_, _, err = t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
+				Expect(err).To(HaveOccurred())
+			})
+		})
+
+		Context("with a deleted file, a request that holds its lock and the "+backend+" metadata backend", func() {
+			var (
+				n    *node.Node
+				held *lockedfile.File
+			)
+
+			BeforeEach(func() {
+				envConfig = map[string]interface{}{
+					"metadata_backend": backend,
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+			})
+
+			JustBeforeEach(func() {
+				var err error
+				n, err = env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "dir1/file1",
+				})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(n.Exists).To(BeTrue())
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+				Expect(t.Delete(env.Ctx, n)).To(Succeed())
+
+				// a request, for example an upload rollback, locks the node as RollbackUpload does
+				held, err = lockedfile.OpenFile(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)
+				Expect(err).ToNot(HaveOccurred())
+				// a failed spec must not leave the lock open
+				DeferCleanup(func() { _ = held.Close() })
+			})
+
+			It("does not let a second request lock the node while the first request holds the lock", func() {
+				_, purgeFunc, err := t.PurgeRecycleItemFunc(env.Ctx, n.SpaceRoot.ID, n.ID, "")
+				Expect(err).ToNot(HaveOccurred())
+				purged := make(chan error, 1)
+				go func() { purged <- purgeFunc() }()
+				// give a purge that does not wait for the lock the time to remove the lock file
+				time.Sleep(100 * time.Millisecond)
+
+				acquired := make(chan *lockedfile.File, 1)
+				go func() {
+					f, err := lockedfile.OpenFile(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)
+					if err == nil {
+						acquired <- f
+					}
+				}()
+				var second *lockedfile.File
+				// a failed spec must not leave the second lock open
+				DeferCleanup(func() {
+					if second == nil {
+						select {
+						case second = <-acquired:
+						default:
+						}
+					}
+					if second != nil {
+						_ = second.Close()
+					}
+				})
+				Consistently(acquired, 200*time.Millisecond).ShouldNot(Receive(&second), "a second request got the lock while the first request holds it")
+
+				Expect(held.Close()).To(Succeed())
+				Eventually(acquired).Should(Receive(&second))
+				Expect(second.Close()).To(Succeed())
+				second = nil
+				Eventually(purged).Should(Receive(BeNil()))
+
+				Expect(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath())).ToNot(BeAnExistingFile())
+			})
 		})
 
 		Context("with a directory that contains a file with a revision and the "+backend+" metadata backend", func() {

@@ -280,15 +280,12 @@ func (MessagePackBackend) IsMetaFile(path string) bool {
 
 // Purge purges the data of a given path
 func (b MessagePackBackend) Purge(_ context.Context, path string) error {
-	if err := b.metaCache.RemoveMetadata(b.cacheKey(path)); err != nil {
-		return err
-	}
+	// Remove the file before the cache entry. A cache error must not leave the file on disk,
+	// and a read between the two steps must not put the attributes back into the cache.
+	// Keep the lock file: the caller can hold the lock. tree.removeNode removes it.
 	metaErr := os.Remove(b.MetadataPath(path))
-	// The lock file is kept while the node exists. Remove it with the node, also when the metadata file is missing.
-	if err := os.Remove(b.LockfilePath(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return metaErr
+	cacheErr := b.metaCache.RemoveMetadata(b.cacheKey(path))
+	return errors.Join(metaErr, cacheErr)
 }
 
 // Rename moves the data for a given path to a new path
