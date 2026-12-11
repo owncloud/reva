@@ -520,8 +520,6 @@ func (t *Tree) Delete(ctx context.Context, n *node.Node) (err error) {
 
 	// Remove lock file if it exists
 	_ = os.Remove(n.LockFilePath())
-	// Remove the metadata lock file. The node does not exist at this path anymore.
-	_ = os.Remove(t.lookup.MetadataBackend().LockfilePath(nodePath))
 
 	// finally remove the entry from the parent dir
 	if err = os.Remove(path); err != nil {
@@ -776,8 +774,10 @@ func (t *Tree) removeNewNode(ctx context.Context, n *node.Node, unlock metadata.
 func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.Node) error {
 	logger := appctx.GetLogger(ctx)
 
-	// Delete does not rename the revisions. Get their prefix before the trash suffix is added to the ID.
-	revisionPrefix := n.InternalPath() + node.RevisionIDDelimiter
+	// Delete does not rename the revisions and the metadata lock file.
+	// Get their paths before the trash suffix is added to the ID.
+	originalPath := n.InternalPath()
+	revisionPrefix := originalPath + node.RevisionIDDelimiter
 
 	if timeSuffix != "" {
 		n.ID = n.ID + node.TrashIDDelimiter + timeSuffix
@@ -807,6 +807,15 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		return err
 	}
 
+	// Delete keeps the metadata lock file at the original path. The node is gone now, so remove it.
+	// Do not stop the purge on an error: the node and its metadata are already removed.
+	if timeSuffix != "" {
+		lockPath := t.lookup.MetadataBackend().LockfilePath(originalPath)
+		if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("path", lockPath).Msg("error removing metadata lock file")
+		}
+	}
+
 	// delete blob from blobstore
 	if n.BlobID != "" {
 		if err := t.DeleteBlob(n); err != nil {
@@ -821,37 +830,55 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		logger.Error().Err(err).Str("path", revisionPrefix+"*").Msg("glob failed badly")
 		return err
 	}
+	// The node is already gone. Do not stop on an error, or the trash item breaks
+	// and the remaining revisions stay on the disk.
+	var sideFiles []string
 	for _, rev := range revs {
-		if t.lookup.MetadataBackend().IsMetaFile(rev) {
+		if !isRevision(rev) {
+			sideFiles = append(sideFiles, rev)
 			continue
 		}
 
 		bID, _, err := t.lookup.ReadBlobIDAndSizeAttr(ctx, rev, nil)
 		if err != nil {
-			logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute")
-			return err
+			logger.Error().Err(err).Str("revision", rev).Msg("error reading blobid attribute, the revision blob stays")
 		}
 
 		if err := utils.RemoveItem(rev); err != nil {
 			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
-			return err
+			continue
 		}
 
-		if err := t.lookup.MetadataBackend().Purge(ctx, rev); err != nil {
+		if err := t.lookup.MetadataBackend().Purge(ctx, rev); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			logger.Error().Err(err).Str("revision", rev).Msg("error purging revision metadata")
-			return err
 		}
 
 		if bID != "" {
 			if err := t.DeleteBlob(&node.Node{SpaceID: n.SpaceID, BlobID: bID}); err != nil {
 				logger.Error().Err(err).Str("revision", rev).Str("blobID", bID).Msg("error removing revision node blob")
-				return err
 			}
 		}
+	}
 
+	// The node is gone, so the side files of its revisions are orphans. Purge can already have removed some of them.
+	for _, f := range sideFiles {
+		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			logger.Error().Err(err).Str("path", f).Msg("error removing revision side file")
+		}
 	}
 
 	return nil
+}
+
+// isRevision reports if the path is a revision. Side files of a revision, for example
+// metadata or lock files, do not have a valid time after the revision delimiter.
+func isRevision(path string) bool {
+	parts := strings.SplitN(filepath.Base(path), node.RevisionIDDelimiter, 2)
+	if len(parts) != 2 {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, parts[1])
+	return err == nil
 }
 
 // Propagate propagates changes to the root of the tree
