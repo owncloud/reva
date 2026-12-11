@@ -351,6 +351,22 @@ var _ = Describe("the postprocessing consumer", func() {
 					_, sErr := os.Stat(session.BinPath())
 					Expect(sErr).ToNot(HaveOccurred())
 				})
+
+				// A later upload replaced this one and its version was dropped, so a
+				// retry can never succeed.
+				It("does not retry a commit the driver refused as superseded", func() {
+					session := preparedSession(true)
+					fs.commitErr = errtypes.Aborted("upload was superseded and rolled back")
+
+					c.processEvent(ctx, events.Event{Event: events.PostprocessingFinished{
+						UploadID: session.ID(),
+						Outcome:  events.PPOutcomeContinue,
+					}})
+
+					Expect(fs.commitCalls).To(Equal(1))
+					Expect(pub.published).To(HaveLen(1))
+					Expect(pub.published[0].(events.UploadReady).Failed).To(BeTrue())
+				})
 			})
 		})
 

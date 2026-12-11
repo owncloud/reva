@@ -239,6 +239,11 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 	if n.IsProcessing(ctx) {
 		return nil, errtypes.ResourceProcessing(ref.String())
 	}
+	// a version whose upload is still in postprocessing has no blob yet
+	if attrs, err := fs.lu.MetadataBackend().All(ctx, fs.lu.InternalPath(spaceID, revisionKey)); err == nil &&
+		node.OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]) != nil {
+		return nil, errtypes.ResourceProcessing(ref.String())
+	}
 
 	// write lock node before copying metadata
 	f, err := lockedfile.OpenFile(fs.lu.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)

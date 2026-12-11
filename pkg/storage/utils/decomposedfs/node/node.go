@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1264,6 +1265,15 @@ func (n *Node) IsProcessing(ctx context.Context) bool {
 	return err == nil && strings.HasPrefix(v, ProcessingStatus)
 }
 
+// OwnProcessingMark returns status if it is the mark of the upload that wrote
+// blobID, the only mark a revision keeps, and nil otherwise.
+func OwnProcessingMark(blobID, status []byte) []byte {
+	if len(blobID) == 0 || string(status) != ProcessingStatus+string(blobID) {
+		return nil
+	}
+	return status
+}
+
 // ProcessingID returns the latest upload session id
 func (n *Node) ProcessingID(ctx context.Context) (string, error) {
 	v, err := n.XattrString(ctx, prefixes.StatusPrefix)
@@ -1450,6 +1460,187 @@ func (n *Node) RevertCurrentRevision(ctx context.Context, unmarkProcessing bool)
 	}
 	return nil
 
+}
+
+// RevisionsWithBlobID returns the paths of the node's revisions that reference blobID.
+// With processingOnly it returns only those still marked as processing for blobID,
+// i.e. revisions captured while that upload's blob was not written yet, and skips
+// revisions it cannot read, so one corrupt revision does not block every later
+// commit and rollback of the node. Without it a read error is returned.
+func (n *Node) RevisionsWithBlobID(ctx context.Context, blobID string, processingOnly bool) ([]string, error) {
+	if blobID == "" {
+		return nil, nil
+	}
+	revisions, err := filepath.Glob(n.InternalPath() + RevisionIDDelimiter + "*")
+	if err != nil {
+		return nil, err
+	}
+	var matches []string
+	var readErr error
+	for _, rev := range revisions {
+		if strings.HasSuffix(rev, ".mpk") || strings.HasSuffix(rev, ".mlock") {
+			continue
+		}
+		attrs, err := n.lu.MetadataBackend().All(ctx, rev)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed since the glob
+		}
+		if err != nil {
+			if processingOnly {
+				appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not read revision, skipping it")
+				continue
+			}
+			// a match elsewhere still proves the blob is referenced
+			if readErr == nil {
+				readErr = fmt.Errorf("could not read revision %s: %w", rev, err)
+			}
+			continue
+		}
+		if string(attrs[prefixes.BlobIDAttr]) != blobID {
+			continue
+		}
+		if processingOnly && string(attrs[prefixes.StatusPrefix]) != ProcessingStatus+blobID {
+			continue
+		}
+		matches = append(matches, rev)
+	}
+	if len(matches) == 0 && readErr != nil {
+		return nil, readErr
+	}
+	return matches, nil
+}
+
+// RemoveProcessingRevisions removes the revisions that captured sessionID's blob while
+// it was still processing. A revision captures the node's BlobID when the node is
+// overwritten, even if that blob is not written yet. If the upload then fails, the
+// revision must go, otherwise restoring it leaves the node pointing at a blob that
+// does not exist. The caller must hold the node's metadata lock.
+func (n *Node) RemoveProcessingRevisions(ctx context.Context, sessionID string) error {
+	revisions, err := n.RevisionsWithBlobID(ctx, sessionID, true)
+	if err != nil {
+		return err
+	}
+	for _, rev := range revisions {
+		if err := n.removeRevision(ctx, rev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ClearRevisionsProcessing removes the processing mark from the revisions that
+// captured sessionID's blob, once that blob is written. The caller must hold the
+// node's metadata lock.
+func (n *Node) ClearRevisionsProcessing(ctx context.Context, sessionID string) error {
+	revisions, err := n.RevisionsWithBlobID(ctx, sessionID, true)
+	if err != nil {
+		return err
+	}
+	for _, rev := range revisions {
+		if err := n.lu.MetadataBackend().Remove(ctx, rev, prefixes.StatusPrefix, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RevertCurrentRevisionLocked restores the latest revision that does not reference
+// skipBlobID, including the processing mark it captured, or purges the node if there
+// is none. It returns the blob size it restored. The node's metadata is restored in
+// one write, so a failure leaves the node as it was. Removing the restored revision
+// afterwards is cleanup: a failure there is logged, and a later revert skips the
+// leftover by its blob ID. The caller must hold the node's metadata lock.
+func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID string) (int64, error) {
+	revisions, err := n.revisionsNewestFirst(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, rev := range revisions {
+		attrs, err := n.lu.MetadataBackend().All(ctx, rev)
+		if err != nil {
+			return 0, fmt.Errorf("could not read revision %s: %w", rev, err)
+		}
+		if string(attrs[prefixes.BlobIDAttr]) == skipBlobID {
+			continue
+		}
+		if _, ok := attrs[prefixes.BlobIDAttr]; !ok {
+			// a revision PrepareUpload created but failed to copy metadata into
+			appctx.GetLogger(ctx).Error().Str("revision", rev).Msg("revision has no blob id, removing it")
+			if err := n.removeRevision(ctx, rev); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		restore := Attributes{
+			// empty if the version was not processing, in the same write as the blob
+			prefixes.StatusPrefix: OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]),
+		}
+		for name, value := range attrs {
+			if strings.HasPrefix(name, prefixes.ChecksumPrefix) ||
+				name == prefixes.TypeAttr ||
+				name == prefixes.BlobIDAttr ||
+				name == prefixes.BlobsizeAttr ||
+				name == prefixes.MTimeAttr {
+				restore[name] = value
+			}
+		}
+		size, err := strconv.ParseInt(string(attrs[prefixes.BlobsizeAttr]), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("could not read blob size of revision %s: %w", rev, err)
+		}
+		if err := n.SetXattrsWithContext(ctx, restore, false); err != nil {
+			return 0, err
+		}
+		if err := n.removeRevision(ctx, rev); err != nil {
+			appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not remove restored revision")
+		}
+		return size, nil
+	}
+	return 0, n.Purge(ctx)
+}
+
+// revisionsNewestFirst returns the node's revisions, the newest first.
+func (n *Node) revisionsNewestFirst(ctx context.Context) ([]string, error) {
+	revPrefix := n.InternalPath() + RevisionIDDelimiter
+	paths, err := filepath.Glob(revPrefix + "*")
+	if err != nil {
+		return nil, err
+	}
+	type revision struct {
+		path string
+		date time.Time
+	}
+	revisions := make([]revision, 0, len(paths))
+	for _, rev := range paths {
+		if strings.HasSuffix(rev, ".mpk") || strings.HasSuffix(rev, ".mlock") {
+			continue
+		}
+		date, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(rev, revPrefix))
+		if err != nil {
+			appctx.GetLogger(ctx).Error().Str("revision", rev).Err(err).Msg("error parsing revision date")
+			continue
+		}
+		revisions = append(revisions, revision{rev, date})
+	}
+	sort.Slice(revisions, func(i, j int) bool { return revisions[i].date.After(revisions[j].date) })
+	sorted := make([]string, len(revisions))
+	for i, r := range revisions {
+		sorted[i] = r.path
+	}
+	return sorted, nil
+}
+
+// removeRevision removes a revision and its metadata.
+func (n *Node) removeRevision(ctx context.Context, rev string) error {
+	// the revision before its metadata, so a failure never leaves a revision
+	// without metadata that a later restore would pick up
+	if err := os.RemoveAll(rev); err != nil {
+		return err
+	}
+	if err := n.lu.MetadataBackend().Purge(ctx, rev); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (n *Node) getLatestRevision(ctx context.Context) (string, error) {
