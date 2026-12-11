@@ -42,10 +42,11 @@ var _ = Describe("RollbackUpload", func() {
 
 		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
 			Return(&provider.ResourcePermissions{
-				InitiateFileUpload: true,
-				Stat:               true,
-				ListFileVersions:   true,
-				RestoreFileVersion: true,
+				InitiateFileUpload:   true,
+				InitiateFileDownload: true,
+				Stat:                 true,
+				ListFileVersions:     true,
+				RestoreFileVersion:   true,
 			}, nil)
 
 		ref = &provider.Reference{
@@ -408,6 +409,38 @@ var _ = Describe("RollbackUpload", func() {
 			Expect(processing).To(BeTrue(), "got %v", err)
 			Expect(blobID()).To(Equal("session-c"))
 		})
+
+		Context("a revision whose upload is still processing", func() {
+			var key string
+			JustBeforeEach(func() {
+				setup()
+				_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-c", storage.UploadInfo{NodeExisted: true, Size: 30})
+				Expect(err).ToNot(HaveOccurred())
+				n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+				Expect(err).ToNot(HaveOccurred())
+				revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", true)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(revs).To(HaveLen(1))
+				key = n.ID + node.RevisionIDDelimiter + strings.TrimPrefix(revs[0], n.InternalPath()+node.RevisionIDDelimiter)
+			})
+
+			It("cannot be downloaded", func() {
+				_, _, err := env.Fs.DownloadRevision(env.Ctx, ref, key, func(*provider.ResourceInfo) bool { return true })
+				_, processing := err.(errtypes.IsResourceProcessing)
+				Expect(processing).To(BeTrue(), "got %v", err)
+			})
+
+			It("cannot be deleted", func() {
+				err := env.Fs.DeleteRevision(env.Ctx, ref, key)
+				_, processing := err.(errtypes.IsResourceProcessing)
+				Expect(processing).To(BeTrue(), "got %v", err)
+				n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+				Expect(err).ToNot(HaveOccurred())
+				revs, err := n.RevisionsWithBlobID(env.Ctx, "session-b", true)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(revs).To(HaveLen(1))
+			})
+		})
 	})
 
 	Context("a step failing after the rollback restored the node", func() {
@@ -701,6 +734,59 @@ var _ = Describe("RollbackUpload", func() {
 		Expect(n.IsProcessing(env.Ctx)).To(BeFalse())
 	})
 
+	It("does not purge an existing file when its previous version is gone", func() {
+		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		revs, err := n.Revisions(env.Ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(HaveLen(1))
+		Expect(n.RemoveRevision(env.Ctx, revs[0])).To(Succeed())
+
+		err = env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: 10})
+		Expect(err).To(HaveOccurred())
+
+		n, err = env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(n.Exists).To(BeTrue())
+	})
+
+	It("rolls back past an unreadable revision", func() {
+		env.Cleanup()
+		var err error
+		env, err = helpers.NewTestEnv(messagepackConfig)
+		Expect(err).ToNot(HaveOccurred())
+		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
+			Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true, ListFileVersions: true}, nil)
+		ref.ResourceId = env.SpaceRootRes
+
+		_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-a", storage.UploadInfo{NodeExisted: false, Size: 10})
+		Expect(err).ToNot(HaveOccurred())
+		_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-b", storage.UploadInfo{NodeExisted: true, Size: 20})
+		Expect(err).ToNot(HaveOccurred())
+
+		n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+		Expect(err).ToNot(HaveOccurred())
+		revs, err := n.Revisions(env.Ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(revs).To(HaveLen(1))
+		// a revision from before capture numbers, so the unreadable one below ranks first
+		Expect(env.Lookup.MetadataBackend().Remove(env.Ctx, revs[0], prefixes.RevisionSeqAttr, true)).To(Succeed())
+		broken := n.InternalPath() + node.RevisionIDDelimiter + time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+		Expect(os.WriteFile(broken, nil, 0600)).To(Succeed())
+		Expect(os.WriteFile(broken+".mpk", []byte("not messagepack"), 0600)).To(Succeed())
+
+		Expect(env.Fs.RollbackUpload(env.Ctx, ref, "session-b", storage.RollbackInfo{NodeExisted: true, SizeDiff: 10})).To(Succeed())
+		Expect(blobID()).To(Equal("session-a"))
+	})
 	It("does not restore a mark of another upload onto the node", func() {
 		_, err := env.Fs.TouchFile(env.Ctx, ref, false, "")
 		Expect(err).ToNot(HaveOccurred())

@@ -116,7 +116,7 @@ func (fs *Decomposedfs) CommitUpload(ctx context.Context, ref *provider.Referenc
 	}); err != nil {
 		return err
 	} else if !referenced {
-		return errtypes.Aborted("Decomposedfs: upload was superseded and rolled back")
+		return storage.ErrUploadSuperseded
 	}
 
 	blobNode := node.New(n.SpaceID, n.ID, "", "", source.Length, sessionID,
@@ -133,7 +133,7 @@ func (fs *Decomposedfs) CommitUpload(ctx context.Context, ref *provider.Referenc
 	// node, and not a revision a later upload captured it in. In one locked step, so
 	// an overwrite cannot capture the mark after it is cleared from revisions.
 	if err := fs.clearProcessing(ctx, n, sessionID, blobNode); err != nil {
-		if _, superseded := err.(errtypes.IsAborted); superseded {
+		if errors.Is(err, storage.ErrUploadSuperseded) {
 			return err
 		}
 		return errors.Wrap(err, "Decomposedfs: could not clear processing mark")
@@ -676,7 +676,7 @@ func (fs *Decomposedfs) clearProcessing(ctx context.Context, n *node.Node, sessi
 			if err := fs.tp.DeleteBlob(blob); err != nil {
 				appctx.GetLogger(ctx).Error().Err(err).Str("nodeid", n.ID).Str("blobid", sessionID).Msg("could not delete blob of superseded upload")
 			}
-			return errtypes.Aborted("Decomposedfs: upload was superseded and rolled back")
+			return storage.ErrUploadSuperseded
 		}
 		return fs.clearProcessingLocked(ctx, n, sessionID)
 	})
