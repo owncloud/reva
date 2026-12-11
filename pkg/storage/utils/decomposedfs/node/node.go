@@ -1501,8 +1501,8 @@ func (n *Node) ClearRevisionsProcessing(ctx context.Context, sessionID string) e
 }
 
 // RevertCurrentRevisionLocked restores the latest revision that does not reference
-// skipBlobID, including the processing mark it captured, or purges the node if there
-// is none. It returns the blob size it restored. The node's metadata is restored in
+// skipBlobID, including the processing mark it captured, or returns an error if there
+// is none: the node existed before the upload, so it must not be purged. It returns the blob size it restored. The node's metadata is restored in
 // one write, so a failure leaves the node as it was. Removing the restored revision
 // afterwards is cleanup: a failure there is logged, and a later revert skips the
 // leftover by its blob ID. The caller must hold the node's metadata lock.
@@ -1514,7 +1514,8 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 	for _, rev := range revisions {
 		attrs, err := n.lu.MetadataBackend().All(ctx, rev)
 		if err != nil {
-			return 0, fmt.Errorf("could not read revision %s: %w", rev, err)
+			appctx.GetLogger(ctx).Error().Err(err).Str("revision", rev).Msg("could not read revision, skipping it")
+			continue
 		}
 		if string(attrs[prefixes.BlobIDAttr]) == skipBlobID {
 			continue
@@ -1552,7 +1553,7 @@ func (n *Node) RevertCurrentRevisionLocked(ctx context.Context, skipBlobID strin
 		}
 		return size, nil
 	}
-	return 0, n.Purge(ctx)
+	return 0, fmt.Errorf("no revision to restore for node %s", n.ID)
 }
 
 // NextRevisionSeq returns the capture number for a revision about to be created from

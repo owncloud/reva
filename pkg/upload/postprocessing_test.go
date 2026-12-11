@@ -3,6 +3,7 @@ package upload
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -356,7 +357,7 @@ var _ = Describe("the postprocessing consumer", func() {
 				// retry can never succeed.
 				It("does not retry a commit the driver refused as superseded", func() {
 					session := preparedSession(true)
-					fs.commitErr = errtypes.Aborted("upload was superseded and rolled back")
+					fs.commitErr = storage.ErrUploadSuperseded
 
 					c.processEvent(ctx, events.Event{Event: events.PostprocessingFinished{
 						UploadID: session.ID(),
@@ -366,6 +367,30 @@ var _ = Describe("the postprocessing consumer", func() {
 					Expect(fs.commitCalls).To(Equal(1))
 					Expect(pub.published).To(HaveLen(1))
 					Expect(pub.published[0].(events.UploadReady).Failed).To(BeTrue())
+				})
+
+				It("does not retry a wrapped superseded commit error", func() {
+					session := preparedSession(true)
+					fs.commitErr = fmt.Errorf("commit: %w", storage.ErrUploadSuperseded)
+
+					c.processEvent(ctx, events.Event{Event: events.PostprocessingFinished{
+						UploadID: session.ID(),
+						Outcome:  events.PPOutcomeContinue,
+					}})
+
+					Expect(fs.commitCalls).To(Equal(1))
+				})
+
+				It("retries another aborted error", func() {
+					session := preparedSession(true)
+					fs.commitErr = errtypes.Aborted("etag mismatch")
+
+					c.processEvent(ctx, events.Event{Event: events.PostprocessingFinished{
+						UploadID: session.ID(),
+						Outcome:  events.PPOutcomeContinue,
+					}})
+
+					Expect(fs.commitCalls).To(Equal(3))
 				})
 			})
 		})
