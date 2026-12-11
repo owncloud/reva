@@ -802,9 +802,9 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		return err
 	}
 
-	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil {
+	// The node file is already gone. Do not stop the purge on an error, or the trash item breaks.
+	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(path)).Msg("error purging node metadata")
-		return err
 	}
 
 	// Delete keeps the metadata lock file at the original path. The node is gone now, so remove it.
@@ -817,10 +817,10 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 	}
 
 	// delete blob from blobstore
+	// Do not stop the purge on an error: a retry cannot find the removed node, so the blob stays in any case.
 	if n.BlobID != "" {
 		if err := t.DeleteBlob(n); err != nil {
-			logger.Error().Err(err).Str("blobID", n.BlobID).Msg("error purging nodes blob")
-			return err
+			logger.Error().Err(err).Str("blobID", n.BlobID).Msg("error purging nodes blob, the blob stays")
 		}
 	}
 
