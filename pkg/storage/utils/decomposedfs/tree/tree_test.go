@@ -303,7 +303,7 @@ var _ = Describe("Tree", func() {
 	})
 
 	// OCISDEV-1658: the messagepack backend keeps the .mlock file while the node exists.
-	// Delete and purge must not leave it, or other files of the node, behind.
+	// Delete keeps it, because other requests can still hold the lock.
 	Context("with an existing file and the messagepack metadata backend", func() {
 		var (
 			n *node.Node
@@ -332,25 +332,64 @@ var _ = Describe("Tree", func() {
 				Expect(t.Delete(env.Ctx, n)).To(Succeed())
 			})
 
-			It("leaves no metadata files at the original location", func() {
+			It("moves the metadata file away from the original location", func() {
 				Expect(env.Lookup.MetadataBackend().MetadataPath(n.InternalPath())).ToNot(BeAnExistingFile())
-				Expect(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath())).ToNot(BeAnExistingFile())
+			})
+
+			It("keeps the lock file at the original location", func() {
+				Expect(env.Lookup.MetadataBackend().LockfilePath(n.InternalPath())).To(BeAnExistingFile())
 			})
 		})
+	})
 
-		Describe("PurgeRecycleItemFunc", func() {
+	// OCISDEV-1658: a purge from the trash bin must not leave files of the node behind.
+	for _, backend := range []string{"messagepack", "xattrs"} {
+		Context("with an existing file with a revision and the "+backend+" metadata backend", func() {
 			const revisionBlobID = "revision-blob-id"
+
+			var (
+				n            *node.Node
+				revisionPath string
+				// suffixes of files to create next to the revision, for example stale lock files
+				revisionSideFiles []string
+				// add an older revision without metadata, for example a leftover of a crash
+				addBrokenRevision bool
+			)
+
+			BeforeEach(func() {
+				envConfig = map[string]interface{}{
+					"metadata_backend": backend,
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+				revisionSideFiles = nil
+				addBrokenRevision = false
+			})
 
 			JustBeforeEach(func() {
 				env.Blobstore.On("Delete", mock.Anything).Return(nil)
 
-				// add a revision of the file
-				revisionPath := n.InternalPath() + node.RevisionIDDelimiter + "2026-11-10T08:43:15.41023Z"
+				var err error
+				n, err = env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+					ResourceId: env.SpaceRootRes,
+					Path:       "dir1/file1",
+				})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(n.Exists).To(BeTrue())
+
+				revisionPath = n.InternalPath() + node.RevisionIDDelimiter + "2026-11-10T08:43:15.41023Z"
 				Expect(os.WriteFile(revisionPath, []byte{}, 0600)).To(Succeed())
 				Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, revisionPath, map[string][]byte{
 					prefixes.BlobIDAttr:   []byte(revisionBlobID),
 					prefixes.BlobsizeAttr: []byte("3"),
 				}, true)).To(Succeed())
+				for _, suffix := range revisionSideFiles {
+					Expect(os.WriteFile(revisionPath+suffix, []byte{}, 0600)).To(Succeed())
+				}
+				if addBrokenRevision {
+					brokenRevisionPath := n.InternalPath() + node.RevisionIDDelimiter + "2026-11-09T08:43:15.41023Z"
+					Expect(os.WriteFile(brokenRevisionPath, []byte{}, 0600)).To(Succeed())
+				}
 
 				Expect(t.Delete(env.Ctx, n)).To(Succeed())
 
@@ -370,8 +409,101 @@ var _ = Describe("Tree", func() {
 					return bn.BlobID == revisionBlobID
 				}))
 			})
+
+			Context("with stale lock files next to the revision", func() {
+				BeforeEach(func() {
+					// a crash can leave the lock file of the metadata backend and of the old filelocks package
+					revisionSideFiles = []string{".mlock", ".flock"}
+				})
+
+				It("leaves no files of the node behind", func() {
+					leftovers, err := filepath.Glob(n.InternalPath() + "*")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(leftovers).To(BeEmpty())
+				})
+			})
+
+			Context("with an older revision without metadata", func() {
+				BeforeEach(func() {
+					addBrokenRevision = true
+				})
+
+				It("leaves no files of the node behind", func() {
+					leftovers, err := filepath.Glob(n.InternalPath() + "*")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(leftovers).To(BeEmpty())
+				})
+
+				It("deletes the blob of the valid revision", func() {
+					env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(bn *node.Node) bool {
+						return bn.BlobID == revisionBlobID
+					}))
+				})
+			})
 		})
-	})
+
+		Context("with a directory that contains a file with a revision and the "+backend+" metadata backend", func() {
+			const revisionBlobID = "revision-blob-id"
+
+			var (
+				dir, file, subdir *node.Node
+			)
+
+			BeforeEach(func() {
+				envConfig = map[string]interface{}{
+					"metadata_backend": backend,
+					// the metadata cache is shared in the process: use a new database for each env
+					"filemetadatacache": map[string]interface{}{"cache_database": uuid.New().String()},
+				}
+			})
+
+			JustBeforeEach(func() {
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+				lookupNode := func(path string) *node.Node {
+					n, err := env.Lookup.NodeFromResource(env.Ctx, &provider.Reference{
+						ResourceId: env.SpaceRootRes,
+						Path:       path,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(n.Exists).To(BeTrue())
+					return n
+				}
+				dir = lookupNode("dir1")
+				file = lookupNode("dir1/file1")
+				subdir = lookupNode("dir1/subdir1")
+
+				revisionPath := file.InternalPath() + node.RevisionIDDelimiter + "2026-11-10T08:43:15.41023Z"
+				Expect(os.WriteFile(revisionPath, []byte{}, 0600)).To(Succeed())
+				Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, revisionPath, map[string][]byte{
+					prefixes.BlobIDAttr:   []byte(revisionBlobID),
+					prefixes.BlobsizeAttr: []byte("3"),
+				}, true)).To(Succeed())
+
+				Expect(t.Delete(env.Ctx, dir)).To(Succeed())
+
+				_, purgeFunc, err := t.PurgeRecycleItemFunc(env.Ctx, dir.SpaceRoot.ID, dir.ID, "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(purgeFunc()).To(Succeed())
+			})
+
+			It("leaves no files of the directory and its children behind", func() {
+				for _, n := range []*node.Node{dir, file, subdir} {
+					leftovers, err := filepath.Glob(n.InternalPath() + "*")
+					Expect(err).ToNot(HaveOccurred())
+					Expect(leftovers).To(BeEmpty(), "leftovers of node %s", n.Name)
+				}
+			})
+
+			It("deletes the blobs of the child file and of its revision", func() {
+				for _, blobID := range []string{file.BlobID, revisionBlobID} {
+					env.Blobstore.AssertCalled(GinkgoT(), "Delete", mock.MatchedBy(func(bn *node.Node) bool {
+						return bn.BlobID == blobID
+					}))
+				}
+			})
+		})
+	}
 
 	Context("with an empty directory", func() {
 		var (
