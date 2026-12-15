@@ -1,19 +1,24 @@
-Bugfix: Don't leave a file pointing at a blob that was never written
+Bugfix: Do not leave a file pointing at a blob that was never written
 
-When a file was overwritten while an earlier upload of it was still in
-postprocessing, the new revision kept the BlobID of that earlier upload. If
-writing the earlier upload's blob then failed, rolling it back changed nothing
-because a later upload owned the node. Once the later upload was rejected by
-postprocessing as well, the file pointed at a blob that did not exist, and
-every download failed with "The specified key does not exist".
+A user can overwrite a file while an earlier upload of it is in postprocessing.
+The new revision then keeps the blob ID of the earlier upload.
 
-A revision now keeps the processing mark of the version it captured, until
-that upload's blob is written. Rolling back an upload that no longer owns the
-file removes only the revisions still marked for it, and restoring a revision
-restores its mark, so the earlier upload owns the file again. A rollback holds
-the file's metadata lock, reverts the folder sizes by what the file actually
-lost, and no longer fails when no upload is processing the file. An upload
-whose version was removed this way is not committed when its postprocessing is
-restarted, so no blob is written that nothing references.
+The earlier upload can fail. A rollback then changed nothing, because a later
+upload owned the file. If postprocessing also rejected the later upload, the
+file pointed at a blob that did not exist. Every download failed with
+"The specified key does not exist".
+
+Decomposedfs now fixes this in these ways:
+
+- A revision keeps the processing mark of the version it captured. The mark
+  stays until the blob of that upload is written.
+- A rollback of an upload that does not own the file removes only the
+  revisions that carry the mark of that upload.
+- A restore of a revision also restores its mark. The earlier upload then
+  owns the file again.
+- A rollback holds the metadata lock of the file. It reverts the folder sizes
+  by the size that the file lost.
+- A restarted upload is not committed when its version was removed. No blob is
+  written that nothing references.
 
 https://github.com/owncloud/reva/pull/891

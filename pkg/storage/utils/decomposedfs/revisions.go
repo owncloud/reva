@@ -159,6 +159,9 @@ func (fs *Decomposedfs) DownloadRevision(ctx context.Context, ref *provider.Refe
 	}
 
 	contentPath := fs.lu.InternalPath(spaceID, revisionKey)
+	if fs.revisionProcessing(ctx, contentPath) {
+		return nil, nil, errtypes.ResourceProcessing(ref.String())
+	}
 
 	blobid, blobsize, err := fs.lu.ReadBlobIDAndSizeAttr(ctx, contentPath, nil)
 	if err != nil {
@@ -245,8 +248,7 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 		return nil, errtypes.ResourceProcessing(ref.String())
 	}
 	// a version whose upload is still in postprocessing has no blob yet
-	if attrs, err := fs.lu.MetadataBackend().All(ctx, fs.lu.InternalPath(spaceID, revisionKey)); err == nil &&
-		node.OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]) != nil {
+	if fs.revisionProcessing(ctx, fs.lu.InternalPath(spaceID, revisionKey)) {
 		return nil, errtypes.ResourceProcessing(ref.String())
 	}
 
@@ -383,11 +385,22 @@ func (fs *Decomposedfs) DeleteRevision(ctx context.Context, ref *provider.Refere
 		return err
 	}
 
+	if fs.revisionProcessing(ctx, fs.lu.InternalPath(n.SpaceID, revisionKey)) {
+		return errtypes.ResourceProcessing(ref.String())
+	}
+
 	if err := os.RemoveAll(fs.lu.InternalPath(n.SpaceID, revisionKey)); err != nil {
 		return err
 	}
 
 	return fs.tp.DeleteBlob(n)
+}
+
+// revisionProcessing reports whether the upload that wrote the revision's blob is
+// still processing, so the blob does not exist yet.
+func (fs *Decomposedfs) revisionProcessing(ctx context.Context, path string) bool {
+	attrs, err := fs.lu.MetadataBackend().All(ctx, path)
+	return err == nil && node.OwnProcessingMark(attrs[prefixes.BlobIDAttr], attrs[prefixes.StatusPrefix]) != nil
 }
 
 func (fs *Decomposedfs) getRevisionNode(ctx context.Context, ref *provider.Reference, revisionKey string, hasPermission func(*provider.ResourcePermissions) bool) (*node.Node, error) {

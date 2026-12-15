@@ -2,6 +2,7 @@ package upload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -548,7 +549,7 @@ func (c *coordinator) finishAsync(ctx context.Context, session Session) error {
 		if _, err = c.commit(ctx, session); err == nil {
 			return nil
 		}
-		if _, superseded := err.(errtypes.IsAborted); superseded || attempt == maxAttempts {
+		if errors.Is(err, storage.ErrUploadSuperseded) || attempt == maxAttempts {
 			break
 		}
 		backoff = min(backoff, maxCommitRetryBackoff)

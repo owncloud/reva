@@ -28,7 +28,12 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	registry "github.com/cs3org/go-cs3apis/cs3/storage/registry/v1beta1"
+	"github.com/owncloud/reva/v2/pkg/errtypes"
 )
+
+// ErrUploadSuperseded is the error CommitUpload returns when a later upload replaced
+// the upload and nothing references its blob any more. A retry cannot succeed.
+var ErrUploadSuperseded = errtypes.Aborted("upload was superseded and rolled back")
 
 type MoveResult struct {
 	SpaceOwner   *user.UserId
