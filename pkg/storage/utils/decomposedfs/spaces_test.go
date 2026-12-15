@@ -303,6 +303,54 @@ var _ = Describe("Spaces", func() {
 		})
 	})
 
+	Describe("List personal spaces of users with short ids", func() {
+		var (
+			env *helpers.TestEnv
+		)
+		BeforeEach(func() {
+			var err error
+			env, err = helpers.NewTestEnv(nil)
+			Expect(err).ToNot(HaveOccurred())
+			env.PermissionsClient.On("CheckPermission", mock.Anything, mock.Anything, mock.Anything).Return(
+				&cs3permissions.CheckPermissionResponse{Status: &rpcv1beta1.Status{Code: rpcv1beta1.Code_CODE_OK}}, nil)
+			env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).Return(node.OwnerPermissions(), nil)
+		})
+
+		AfterEach(func() {
+			if env != nil {
+				env.Cleanup()
+			}
+		})
+
+		DescribeTable("lists the personal space",
+			func(userID string) {
+				u := &userv1beta1.User{
+					Id:       &userv1beta1.UserId{OpaqueId: userID, Idp: "idp", Type: userv1beta1.UserType_USER_TYPE_PRIMARY},
+					Username: userID,
+				}
+				ctx := ctxpkg.ContextSetUser(context.Background(), u)
+				_, err := env.Fs.CreateStorageSpace(ctx, &provider.CreateStorageSpaceRequest{Owner: u, Type: "personal", Name: userID})
+				Expect(err).ToNot(HaveOccurred())
+
+				spaces, err := env.Fs.ListStorageSpaces(ctx, []*provider.ListStorageSpacesRequest_Filter{
+					{
+						Type: provider.ListStorageSpacesRequest_Filter_TYPE_USER,
+						Term: &provider.ListStorageSpacesRequest_Filter_User{User: u.Id},
+					},
+				}, false)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(spaces).To(HaveLen(1))
+				Expect(spaces[0].GetId().GetOpaqueId()).To(ContainSubstring(userID))
+				Expect(spaces[0].GetSpaceType()).To(Equal("personal"))
+			},
+			Entry("1 char", "a"),
+			Entry("2 chars", "ab"),
+			Entry("6 chars", "jperez"),
+			Entry("8 chars", "agongonb"),
+			Entry("9 chars", "jperez123"),
+		)
+	})
+
 	Describe("Update Space", func() {
 		var (
 			env     *helpers.TestEnv
