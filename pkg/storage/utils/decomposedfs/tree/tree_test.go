@@ -625,6 +625,17 @@ var _ = Describe("Tree", func() {
 		Entry("uuid", "../../../spaces/4c/510ada-c86b-4815-8820-42cdf82c3d51/nodes/4c/51/0a/da/-c86b-4815-8820-42cdf82c3d51", "4c510ada-c86b-4815-8820-42cdf82c3d51", "4c510ada-c86b-4815-8820-42cdf82c3d51", false),
 		Entry("uuid", "../../../spaces/4c/510ada-c86b-4815-8820-42cdf82c3d51/nodes/4c/51/0a/da/-c86b-4815-8820-42cdf82c3d51.T.2022-02-24T12:35:18.196484592Z", "4c510ada-c86b-4815-8820-42cdf82c3d51", "4c510ada-c86b-4815-8820-42cdf82c3d51.T.2022-02-24T12:35:18.196484592Z", false),
 		Entry("short", "../../../spaces/sp/ace-id/nodes/sh/or/tn/od/eid", "space-id", "shortnodeid", false),
+		Entry("8 char id", "../../../spaces/ag/ongonb/nodes/ag/on/go/nb", "agongonb", "agongonb", false),
+		Entry("7 char id", "../../../spaces/ag/ongon/nodes/ag/on/go/n", "agongon", "agongon", false),
+		Entry("6 char id", "../../../spaces/jp/erez/nodes/jp/er/ez", "jperez", "jperez", false),
+		Entry("3 char id", "../../../spaces/ab/c/nodes/ab/c", "abc", "abc", false),
+		Entry("2 char id", "../../../spaces/ab/nodes/ab", "ab", "ab", false),
+		Entry("1 char id", "../../../spaces/a/nodes/a", "a", "a", false),
+		Entry("id containing nodes", "../../../spaces/xx/nodes/nodes/xx/no/de/s", "xxnodes", "xxnodes", false),
+		Entry("short id padded with trailing slashes", "../../../spaces/ag/ongonb/nodes/ag/on/go/nb/", "agongonb", "agongonb", false),
+		Entry("unsplit space id", "../../../spaces/spaceid/nodes/sp/ac/ei/d", "", "", true),
+		Entry("missing node id", "../../../spaces/ab/nodes", "", "", true),
+		Entry("missing nodes", "../../../spaces/ab/cd/ef/gh/ij/kl/mn", "", "", true),
 	)
 
 	Describe("ListFolder", func() {
