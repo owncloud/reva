@@ -1172,7 +1172,7 @@ func (n *Node) Purge(ctx context.Context) error {
 		return err
 	}
 
-	// remove .mpk and .mlock files
+	// remove the metadata, keep the lock file: the caller can hold the lock
 	return n.lu.MetadataBackend().Purge(ctx, n.InternalPath())
 }
 
