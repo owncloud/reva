@@ -21,6 +21,7 @@ package appregistry
 import (
 	"context"
 	"sort"
+	"sync"
 	"testing"
 
 	registrypb "github.com/cs3org/go-cs3apis/cs3/app/registry/v1beta1"
@@ -365,4 +366,85 @@ func TestNew(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_ListSupportedMimeTypesDoesNotMutateRegistry(t *testing.T) {
+	rr, err := static.New(map[string]interface{}{
+		"mime_types": []map[string]interface{}{
+			{"mime_type": "text/a", "extension": "a", "name": "A"},
+			{"mime_type": "text/b", "extension": "b", "name": "B"},
+		},
+	})
+	assert.NoError(t, err)
+	ss := &svc{reg: rr}
+	ctx := context.Background()
+
+	_, err = ss.AddAppProvider(ctx, &registrypb.AddAppProviderRequest{Provider: &registrypb.ProviderInfo{
+		Name:      "Office",
+		Address:   "office",
+		MimeTypes: []string{"text/a", "text/b"},
+	}})
+	assert.NoError(t, err)
+
+	res, err := ss.ListSupportedMimeTypes(ctx, &registrypb.ListSupportedMimeTypesRequest{})
+	assert.NoError(t, err)
+	for _, mt := range res.MimeTypes {
+		for _, p := range mt.AppProviders {
+			assert.Nil(t, p.MimeTypes, "the response must not expose the provider's mime types")
+		}
+	}
+
+	// the provider registers again without text/b
+	_, err = ss.AddAppProvider(ctx, &registrypb.AddAppProviderRequest{Provider: &registrypb.ProviderInfo{
+		Name:      "Office",
+		Address:   "office",
+		MimeTypes: []string{"text/a"},
+	}})
+	assert.NoError(t, err)
+
+	providers, err := ss.ListAppProviders(ctx, &registrypb.ListAppProvidersRequest{})
+	assert.NoError(t, err)
+	if assert.Len(t, providers.Providers, 1) {
+		assert.Equal(t, []string{"text/a"}, providers.Providers[0].MimeTypes)
+	}
+
+	res, err = ss.ListSupportedMimeTypes(ctx, &registrypb.ListSupportedMimeTypesRequest{})
+	assert.NoError(t, err)
+	listed := map[string][]string{}
+	for _, mt := range res.MimeTypes {
+		for _, p := range mt.AppProviders {
+			listed[mt.MimeType] = append(listed[mt.MimeType], p.Address)
+		}
+	}
+	assert.Equal(t, map[string][]string{"text/a": {"office"}}, listed)
+}
+
+func Test_ListSupportedMimeTypesConcurrentWithAddAppProvider(t *testing.T) {
+	rr, err := static.New(map[string]interface{}{
+		"mime_types": []map[string]interface{}{
+			{"mime_type": "text/a", "extension": "a", "name": "A"},
+		},
+	})
+	assert.NoError(t, err)
+	ss := &svc{reg: rr}
+	ctx := context.Background()
+	add := func() {
+		_, _ = ss.AddAppProvider(ctx, &registrypb.AddAppProviderRequest{Provider: &registrypb.ProviderInfo{
+			Name:      "Office",
+			Address:   "office",
+			MimeTypes: []string{"text/a"},
+		}})
+	}
+	add()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); add() }()
+		go func() {
+			defer wg.Done()
+			_, _ = ss.ListSupportedMimeTypes(ctx, &registrypb.ListSupportedMimeTypesRequest{})
+		}()
+	}
+	wg.Wait()
 }
