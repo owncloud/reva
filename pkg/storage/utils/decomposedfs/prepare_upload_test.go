@@ -3,6 +3,7 @@ package decomposedfs_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"time"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -334,6 +335,52 @@ var _ = Describe("PrepareUpload", func() {
 			Expect(len(revisions)).To(BeNumerically(">=", 1))
 		})
 
+		// a restore whose revision removal failed leaves a revision at the node's mtime
+		// that references the node's own blob
+		It("keeps the node's blob when reclaiming a revision that references it", func() {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			mtime := time.Now().UTC().Format(time.RFC3339Nano)
+			attrs := node.Attributes{
+				prefixes.BlobIDAttr:                 []byte("live-blob"),
+				prefixes.BlobsizeAttr:               []byte("10"),
+				prefixes.MTimeAttr:                  []byte(mtime),
+				prefixes.ChecksumPrefix + "md5":     []byte("md5"),
+				prefixes.ChecksumPrefix + "sha1":    []byte("sha1"),
+				prefixes.ChecksumPrefix + "adler32": []byte("adler32"),
+			}
+			Expect(n.SetXattrsWithContext(env.Ctx, attrs, true)).To(Succeed())
+			leftover := n.InternalPath() + node.RevisionIDDelimiter + mtime
+			Expect(os.WriteFile(leftover, nil, 0600)).To(Succeed())
+			Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, leftover, attrs, false)).To(Succeed())
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(d *node.Node) bool {
+				return d.BlobID == "live-blob"
+			}))
+		})
+
+		// only the mark of the captured version's own upload is ever cleared on a revision
+		It("does not copy a mark of another upload onto the revision", func() {
+			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-1", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(n.SetXattrString(env.Ctx, prefixes.StatusPrefix, node.ProcessingStatus)).To(Succeed())
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+
+			revs, err := n.RevisionsWithBlobID(env.Ctx, "session-1", false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(HaveLen(1))
+			_, err = env.Lookup.MetadataBackend().Get(env.Ctx, revs[0], prefixes.StatusPrefix)
+			Expect(err).To(HaveOccurred(), "the revision should carry no processing mark")
+		})
+
 		It("marks the node as processing for the new session", func() {
 			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-1", storage.UploadInfo{NodeExisted: false, Size: 10})
 			Expect(err).ToNot(HaveOccurred())
@@ -403,6 +450,66 @@ var _ = Describe("PrepareUpload", func() {
 				}, nil)
 			_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
 			Expect(err).ToNot(HaveOccurred())
+		})
+
+		It("leaves no revision behind when it fails after creating one", func() {
+			_, err := env.Fs.PrepareUpload(env.Ctx, ref, "session-1", storage.UploadInfo{NodeExisted: false, Size: 10})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(env.Fs.MarkProcessing(env.Ctx, ref, false, "session-1")).To(Succeed())
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			// fails NextRevisionSeq, after the revision file and its metadata are written
+			Expect(n.SetXattrString(env.Ctx, prefixes.RevisionSeqAttr, "not a number")).To(Succeed())
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).To(HaveOccurred())
+
+			revs, err := filepath.Glob(n.InternalPath() + node.RevisionIDDelimiter + "*")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(revs).To(BeEmpty())
+		})
+
+		It("keeps a version from before versioning was disabled under the same name", func() {
+			n, err := env.Lookup.NodeFromResource(env.Ctx, ref)
+			Expect(err).ToNot(HaveOccurred())
+			mtime := time.Now().UTC().Format(time.RFC3339Nano)
+			checksums := node.Attributes{
+				prefixes.ChecksumPrefix + "md5":     []byte("md5"),
+				prefixes.ChecksumPrefix + "sha1":    []byte("sha1"),
+				prefixes.ChecksumPrefix + "adler32": []byte("adler32"),
+			}
+			nodeAttrs := node.Attributes{
+				prefixes.BlobIDAttr:   []byte("live-blob"),
+				prefixes.BlobsizeAttr: []byte("10"),
+				prefixes.MTimeAttr:    []byte(mtime),
+			}
+			for k, v := range checksums {
+				nodeAttrs[k] = v
+			}
+			Expect(n.SetXattrsWithContext(env.Ctx, nodeAttrs, true)).To(Succeed())
+			kept := n.InternalPath() + node.RevisionIDDelimiter + mtime
+			Expect(os.WriteFile(kept, nil, 0600)).To(Succeed())
+			keptAttrs := node.Attributes{
+				prefixes.BlobIDAttr:   []byte("kept-blob"),
+				prefixes.BlobsizeAttr: []byte("10"),
+			}
+			for k, v := range checksums {
+				keptAttrs[k] = v
+			}
+			Expect(env.Lookup.MetadataBackend().SetMultiple(env.Ctx, kept, keptAttrs, false)).To(Succeed())
+			env.Blobstore.On("Delete", mock.Anything).Return(nil)
+
+			_, err = env.Fs.PrepareUpload(env.Ctx, ref, "session-2", storage.UploadInfo{NodeExisted: true, Size: 20})
+			Expect(err).ToNot(HaveOccurred())
+
+			env.Blobstore.AssertNotCalled(GinkgoT(), "Delete", mock.MatchedBy(func(d *node.Node) bool {
+				return d.BlobID == "kept-blob"
+			}))
+			blobID, err := env.Lookup.MetadataBackend().Get(env.Ctx, kept, prefixes.BlobIDAttr)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(blobID)).To(Equal("kept-blob"))
+			_, err = env.Lookup.MetadataBackend().Get(env.Ctx, kept, prefixes.TransientRevisionAttr)
+			Expect(err).To(HaveOccurred(), "the kept version should not become transient")
 		})
 
 		It("does not create a version file and returns VersionCreated=false", func() {

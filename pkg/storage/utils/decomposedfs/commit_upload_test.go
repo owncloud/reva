@@ -51,7 +51,7 @@ var _ = Describe("CommitUpload", func() {
 
 		// TouchFile-first protocol: node must exist before CommitUpload is called.
 		env.Permissions.On("AssemblePermissions", mock.Anything, mock.Anything, mock.Anything).
-			Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true}, nil).Times(1)
+			Return(&provider.ResourcePermissions{InitiateFileUpload: true, Stat: true}, nil)
 		_, err = env.Fs.TouchFile(env.Ctx, ref, false, "")
 		Expect(err).ToNot(HaveOccurred())
 	})
@@ -61,6 +61,12 @@ var _ = Describe("CommitUpload", func() {
 			env.Cleanup()
 		}
 	})
+
+	// CommitUpload writes the blob slot PrepareUpload set up for the session.
+	prepare := func(sessionID string, nodeExisted bool) {
+		_, err := env.Fs.PrepareUpload(env.Ctx, ref, sessionID, storage.UploadInfo{NodeExisted: nodeExisted})
+		Expect(err).ToNot(HaveOccurred())
+	}
 
 	makeSource := func(content []byte) storage.UploadSource {
 		return storage.UploadSource{
@@ -95,6 +101,7 @@ var _ = Describe("CommitUpload", func() {
 		It("writes bytes to the blobstore", func() {
 			env.Blobstore.On("UploadFromReader", mock.AnythingOfType("*node.Node"), mock.Anything, mock.AnythingOfType("int64")).Return(nil)
 
+			prepare("session-1", false)
 			err := env.Fs.CommitUpload(env.Ctx, ref, "session-1", makeSource([]byte("hello reva")))
 
 			Expect(err).ToNot(HaveOccurred())
@@ -111,9 +118,11 @@ var _ = Describe("CommitUpload", func() {
 					capturedNodes = append(capturedNodes, n)
 				}).Return(nil)
 
+			prepare("session-1", false)
 			err := env.Fs.CommitUpload(env.Ctx, ref, "session-1", makeSource([]byte("original content")))
 			Expect(err).ToNot(HaveOccurred())
 
+			prepare("session-2", true)
 			err = env.Fs.CommitUpload(env.Ctx, ref, "session-2", makeSource([]byte("brand new content")))
 			Expect(err).ToNot(HaveOccurred())
 
@@ -136,6 +145,7 @@ var _ = Describe("CommitUpload", func() {
 			Expect(err).ToNot(HaveOccurred())
 			tmBefore, _ := parentNode.GetTMTime(env.Ctx)
 
+			prepare("session-1", false)
 			err = env.Fs.CommitUpload(env.Ctx, ref, "session-1", makeSource([]byte("hello")))
 			Expect(err).ToNot(HaveOccurred())
 
@@ -153,6 +163,7 @@ var _ = Describe("CommitUpload", func() {
 			env.Blobstore.On("UploadFromReader", mock.AnythingOfType("*node.Node"), mock.Anything, mock.AnythingOfType("int64")).Return(writeErr)
 			env.Blobstore.On("Delete", mock.AnythingOfType("*node.Node")).Return(nil)
 
+			prepare("session-1", false)
 			err := env.Fs.CommitUpload(env.Ctx, ref, "session-1", makeSource([]byte("hello")))
 
 			Expect(err).To(HaveOccurred())
