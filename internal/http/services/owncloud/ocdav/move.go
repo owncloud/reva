@@ -20,9 +20,13 @@ package ocdav
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"path"
+	"strings"
 
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
@@ -179,6 +183,30 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// A path may have been reused since the editor opened it. Check the
+	// requested identity before touching the destination, then move by ID
+	// so a later replacement at the same path cannot be moved either.
+	moveSource := src
+	if expected := r.Header.Get(net.HeaderOCIfFileID); expected != "" {
+		id := srcStatRes.GetInfo().GetId()
+		if id.GetOpaqueId() == "" || storagespace.FormatResourceID(id) != expected {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		moveSource = &provider.Reference{ResourceId: id, Path: "."}
+		if destinationIsNotAllowed(moveSource, dst) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+	}
+
+	// Editor clients present a per-open credential, never a discovered WOPI lock ID.
+	lockID, allowed := moveLockID(srcStatRes.GetInfo().GetLock(), requestLockToken(r))
+	if !allowed {
+		w.WriteHeader(http.StatusLocked)
+		return
+	}
+
 	// check dst exists
 	dstStatReq := &provider.StatRequest{Ref: dst}
 	dstStatRes, err := client.Stat(ctx, dstStatReq)
@@ -321,9 +349,9 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 		dst.ResourceId = dstStatRes.GetInfo().GetParentId()
 	}
 	mReq := &provider.MoveRequest{
-		Source:      src,
+		Source:      moveSource,
 		Destination: dst,
-		LockId:      requestLockToken(r),
+		LockId:      lockID,
 	}
 	mRes, err := client.Move(ctx, mReq)
 	if err != nil {
@@ -374,4 +402,24 @@ func (s *svc) handleMove(ctx context.Context, w http.ResponseWriter, r *http.Req
 	w.Header().Set(net.HeaderOCFileID, storagespace.FormatResourceID(info.Id))
 	w.Header().Set(net.HeaderOCETag, info.Etag)
 	w.WriteHeader(successCode)
+}
+
+func moveLockID(lock *provider.Lock, presented string) (string, bool) {
+	session, isEditor := strings.CutPrefix(presented, "urn:ocis:edit:")
+	expected := utils.ReadPlainFromOpaque(lock.GetOpaque(), "edit-session")
+	if !isEditor {
+		// A lock ID advertised through DAV is not proof of editor ownership.
+		if expected != "" {
+			return "", false
+		}
+		return presented, true
+	}
+	if session == "" || expected == "" || lock.GetLockId() == "" || lock.GetAppName() == "" || lock.GetUser() != nil {
+		return "", false
+	}
+	digest := sha256.Sum256([]byte(session))
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(hex.EncodeToString(digest[:]))) != 1 {
+		return "", false
+	}
+	return lock.GetLockId(), true
 }

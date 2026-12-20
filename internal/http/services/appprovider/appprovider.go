@@ -26,8 +26,8 @@ import (
 	"path"
 	"strings"
 
+	app "github.com/cs3org/go-cs3apis/cs3/app/provider/v1beta1"
 	appregistry "github.com/cs3org/go-cs3apis/cs3/app/registry/v1beta1"
-	"github.com/owncloud/reva/v2/pkg/app/registry/micro"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/auth/provider/v1beta1"
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
@@ -36,6 +36,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	ua "github.com/mileusna/useragent"
 	"github.com/mitchellh/mapstructure"
+	"github.com/owncloud/reva/v2/pkg/app/registry/micro"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/status"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
@@ -467,7 +468,7 @@ func (s *svc) handleOpen(openMode int) http.HandlerFunc {
 
 		switch openMode {
 		case openModeNormal:
-			payload = openRes.AppUrl
+			payload = newOpenInAppResponse(openRes)
 
 		case openModeWeb:
 			payload, err = newOpenInWebResponse(s.conf.WebBaseURI, s.conf.Web.URLParamsMapping, s.conf.Web.StaticURLParams, fileID, appName, r.Form.Get("view_mode"))
@@ -493,6 +494,20 @@ func (s *svc) handleOpen(openMode int) http.HandlerFunc {
 			writeError(w, r, appErrorServerError, "Internal error with JSON payload",
 				errors.Wrap(err, "error encoding JSON response"))
 		}
+	}
+}
+
+// Clients forward every form parameter to the provider. Keep the host's
+// session separate so clients unaware of this field simply ignore it.
+type openInAppResponse struct {
+	*app.OpenInAppURL
+	EditSession string `json:"oc_edit_session,omitempty"`
+}
+
+func newOpenInAppResponse(res *app.OpenInAppResponse) openInAppResponse {
+	return openInAppResponse{
+		OpenInAppURL: res.GetAppUrl(),
+		EditSession:  utils.ReadPlainFromOpaque(res.GetOpaque(), "oc_edit_session"),
 	}
 }
 

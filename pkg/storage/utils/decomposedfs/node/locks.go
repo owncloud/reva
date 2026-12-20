@@ -210,6 +210,10 @@ func (n *Node) RefreshLock(ctx context.Context, lock *provider.Lock, existingLoc
 		return err
 	}
 
+	// A refresh or relock from a co-editor must not transfer rename authority.
+	if digest := utils.ReadPlainFromOpaque(readLock.Opaque, "edit-session"); digest != "" {
+		lock.Opaque = utils.AppendPlainToOpaque(lock.Opaque, "edit-session", digest)
+	}
 	// Rewind to the beginning of the file before writing a refreshed lock
 	_, err = f.Seek(0, 0)
 	if err != nil {

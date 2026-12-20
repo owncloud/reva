@@ -33,6 +33,7 @@ import (
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
+	"github.com/owncloud/reva/v2/pkg/utils"
 )
 
 var _ = Describe("Node locks", func() {
@@ -265,6 +266,23 @@ var _ = Describe("Node locks", func() {
 				Expect(err.Error()).To(ContainSubstring("lock does not exist"))
 			})
 		})
+	})
+
+	It("preserves the opening editor session across refresh and relock", func() {
+		lockByApp.Opaque = utils.AppendPlainToOpaque(nil, "edit-session", "original")
+		Expect(n.SetLock(env.Ctx, lockByApp)).To(Succeed())
+		for _, oldID := range []string{"", lockByApp.LockId} {
+			next := &provider.Lock{Type: lockByApp.Type, AppName: lockByApp.AppName, LockId: lockByApp.LockId}
+			if oldID != "" {
+				next.LockId = uuid.New().String()
+				next.Opaque = utils.AppendPlainToOpaque(nil, "edit-session", "co-editor")
+			}
+			Expect(n.RefreshLock(env.Ctx, next, oldID)).To(Succeed())
+			stored, err := n.ReadLock(env.Ctx, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stored.LockId).To(Equal(next.LockId))
+			Expect(utils.ReadPlainFromOpaque(stored.Opaque, "edit-session")).To(Equal("original"))
+		}
 	})
 
 	Context("with an existing lock for an app", func() {

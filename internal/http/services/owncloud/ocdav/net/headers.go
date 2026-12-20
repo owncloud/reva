@@ -52,6 +52,7 @@ const (
 
 // Non standard HTTP headers.
 const (
+	HeaderOCIfFileID           = "OC-If-FileId"
 	HeaderOCFileID             = "OC-FileId"
 	HeaderOCETag               = "OC-ETag"
 	HeaderOCChecksum           = "OC-Checksum"

@@ -996,6 +996,39 @@ var _ = Describe("ocdav", func() {
 			}, nil)
 		})
 
+		Describe("MOVE with an expected source ID", func() {
+			BeforeEach(func() {
+				rr = httptest.NewRecorder()
+				req = httptest.NewRequest("MOVE", basePath+"/provider-1$userspace/draft.md", nil).WithContext(ctx)
+				req.Header.Set(net.HeaderDestination, basePath+"/provider-1$userspace/final.md")
+				req.Header.Set(net.HeaderOCIfFileID, "provider-1$userspace!original")
+				req.Header.Set("Overwrite", "F")
+			})
+			It("rejects a replacement before looking up the destination", func() {
+				mockPathStat("./draft.md", status.NewOK(ctx), &cs3storageprovider.ResourceInfo{Id: mockReference("replacement", ".").ResourceId})
+				handler.Handler().ServeHTTP(rr, req)
+				Expect(rr).To(HaveHTTPStatus(http.StatusPreconditionFailed))
+				client.AssertNumberOfCalls(GinkgoT(), "Move", 0)
+			})
+			It("moves the verified ID instead of resolving the source path again", func() {
+				original := mockReference("original", ".")
+				mockPathStat("./draft.md", status.NewOK(ctx), &cs3storageprovider.ResourceInfo{Id: original.ResourceId})
+				client.On("Stat", mock.Anything, mock.MatchedBy(func(r *cs3storageprovider.StatRequest) bool {
+					return r.Ref.Path == "./final.md"
+				})).Return(&cs3storageprovider.StatResponse{
+					Status: status.NewNotFound(ctx, "missing"),
+				}, nil).Once()
+				mockPathStat(".", status.NewOK(ctx), userspace.RootInfo)
+				mockPathStat("./final.md", status.NewOK(ctx), &cs3storageprovider.ResourceInfo{Id: original.ResourceId})
+				client.On("Move", mock.Anything, mock.MatchedBy(func(r *cs3storageprovider.MoveRequest) bool {
+					return utils.ResourceEqual(r.Source, original) && r.Destination.Path == "./final.md"
+				})).Return(&cs3storageprovider.MoveResponse{Status: status.NewOK(ctx)}, nil).Once()
+				handler.Handler().ServeHTTP(rr, req)
+				Expect(rr).To(HaveHTTPStatus(http.StatusCreated))
+				client.AssertNumberOfCalls(GinkgoT(), "Move", 1)
+			})
+		})
+
 		Describe("MOVE", func() {
 			// The variables that used in a JustBeforeEach must be defined in the BeforeEach
 			var reqPath, dstPath, dstFileName string

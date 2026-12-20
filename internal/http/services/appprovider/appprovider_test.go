@@ -2,12 +2,16 @@ package appprovider
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
+	app "github.com/cs3org/go-cs3apis/cs3/app/provider/v1beta1"
 	providerv1beta1 "github.com/cs3org/go-cs3apis/cs3/auth/provider/v1beta1"
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
+	"github.com/owncloud/reva/v2/pkg/utils"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetViewModeFromPublicScope(t *testing.T) {
@@ -47,4 +51,19 @@ func TestGetViewModeFromPublicScopeNoPublicShare(t *testing.T) {
 	if got != gateway.OpenInAppRequest_VIEW_MODE_INVALID {
 		t.Errorf("got %v, want VIEW_MODE_INVALID", got)
 	}
+}
+
+func TestHostSessionIsSeparateFromProviderForm(t *testing.T) {
+	res := &app.OpenInAppResponse{AppUrl: &app.OpenInAppURL{
+		Method: "POST", AppUrl: "https://editor.example", FormParameters: map[string]string{"access_token": "token"},
+	}}
+	original, err := json.Marshal(res.AppUrl)
+	require.NoError(t, err)
+	body, err := json.Marshal(newOpenInAppResponse(res))
+	require.NoError(t, err)
+	require.JSONEq(t, string(original), string(body))
+	res.Opaque = utils.AppendPlainToOpaque(nil, "oc_edit_session", "host-only")
+	body, err = json.Marshal(newOpenInAppResponse(res))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"method":"POST","app_url":"https://editor.example","form_parameters":{"access_token":"token"},"oc_edit_session":"host-only"}`, string(body))
 }
