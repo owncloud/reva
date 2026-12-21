@@ -101,6 +101,14 @@ var _ = Describe("legacy root probe", func() {
 		Entry("at /webdav/", "/webdav/"),
 	)
 
+	It("is passed on to the regular handler without an authenticated user", func() {
+		ctx = context.Background()
+		rr := serve(newHandler(false), "/remote.php/webdav/")
+
+		Expect(rr.Code).ToNot(Equal(http.StatusMultiStatus))
+		client.AssertCalled(GinkgoT(), "GetUser", mock.Anything, mock.Anything)
+	})
+
 	DescribeTable("is passed on to the regular handler",
 		func(resolveLegacyRootProperties bool, path, depth string) {
 			rr := serveWithDepth(newHandler(resolveLegacyRootProperties), path, depth)

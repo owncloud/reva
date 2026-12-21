@@ -28,6 +28,7 @@ import (
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/net"
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/prop"
 	"github.com/owncloud/reva/v2/pkg/appctx"
+	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 )
 
 // maxLegacyRootProbeBodySize is the largest request body that is inspected for
@@ -45,8 +46,8 @@ const maxLegacyRootProbeBodySize = 1024
 // needs a lookup of all spaces mounted below it, including every received
 // share, which makes this check very expensive.
 //
-// The request has already been authenticated when it reaches ocdav, so the
-// check is answered with a 207 Multi-Status that reports the property as not
+// The check is only answered when the request carries an authenticated user,
+// with a 207 Multi-Status that reports the property as not
 // found (RFC 4918, section 9.1). With "Prefer: return=minimal" the not found
 // property is omitted and a 200 OK status is returned instead (RFC 8144,
 // section 2.1).
@@ -56,6 +57,10 @@ const maxLegacyRootProbeBodySize = 1024
 // regular handler. It returns true when the response has been written. When it
 // returns false, the request body is restored so it can be read again.
 func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
+	// the probe reports a successful login, so only answer it for an authenticated user
+	if _, ok := ctxpkg.ContextGetUser(r.Context()); !ok {
+		return false
+	}
 	if r.URL.Path != "/" && r.URL.Path != "" {
 		return false
 	}

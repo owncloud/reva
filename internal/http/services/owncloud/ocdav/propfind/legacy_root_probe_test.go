@@ -26,8 +26,10 @@ import (
 	"net/http/httptest"
 	"strings"
 
+	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/net"
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/propfind"
+	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -46,7 +48,8 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 			if depth != "" {
 				req.Header.Set(net.HeaderDepth, depth)
 			}
-			return req.WithContext(context.WithValue(context.Background(), net.CtxKeyBaseURI, baseURI))
+			ctx := ctxpkg.ContextSetUser(context.Background(), &userpb.User{Id: &userpb.UserId{OpaqueId: "username"}, Username: "username"})
+			return req.WithContext(context.WithValue(ctx, net.CtxKeyBaseURI, baseURI))
 		}
 		parse = func(rr *httptest.ResponseRecorder) *propfind.MultiStatusResponseUnmarshalXML {
 			res := &propfind.MultiStatusResponseUnmarshalXML{}
@@ -77,6 +80,19 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 		Entry("remote.php/webdav without trailing slash", "/remote.php/webdav", "", "/remote.php/webdav/"),
 		Entry("webdav", "/webdav", "/", "/webdav/"),
 	)
+
+	It("is not answered without an authenticated user", func() {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest("PROPFIND", "/", strings.NewReader(desktopClientProbe))
+		req.Header.Set(net.HeaderDepth, "0")
+		req = req.WithContext(context.WithValue(context.Background(), net.CtxKeyBaseURI, "/remote.php/webdav"))
+
+		Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeFalse())
+		Expect(rr.Body.Len()).To(BeZero(), "nothing must be written")
+		restored, err := io.ReadAll(req.Body)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(restored)).To(Equal(desktopClientProbe))
+	})
 
 	It("keeps Vary values set by earlier middleware", func() {
 		rr := httptest.NewRecorder()
