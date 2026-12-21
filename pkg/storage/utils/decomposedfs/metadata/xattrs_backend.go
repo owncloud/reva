@@ -133,8 +133,8 @@ func (b XattrsBackend) getAll(ctx context.Context, path string, skipCache, acqui
 	attribs := map[string][]byte{}
 
 	if readsUnderLock(ctx, path) {
-		// the caller holds the lock, taking it again would wait for ourselves
-		skipCache, acquireLock = true, false
+		// decide on the stored attributes, see ContextWithLockedNode
+		skipCache = true
 	}
 	if !skipCache {
 		err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)

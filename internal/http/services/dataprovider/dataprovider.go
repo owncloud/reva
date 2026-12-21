@@ -141,7 +141,8 @@ func New(m map[string]interface{}, log *zerolog.Logger) (global.Service, error) 
 
 func getFS(c *config, stream events.Stream, log *zerolog.Logger) (storage.FS, error) {
 	if f, ok := registry.NewFuncs[c.Driver]; ok {
-		return f(c.Drivers[c.Driver], stream, log)
+		// the driver looks for upload sessions where the coordinator keeps them
+		return f(upload.DriverConfWithUploadDirectory(c.Drivers[c.Driver], c.UploadDirectory), stream, log)
 	}
 	return nil, fmt.Errorf("driver not found: %s", c.Driver)
 }

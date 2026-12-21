@@ -10,10 +10,23 @@ received shares of a user, the share manager then showed no shares and could not
 add new ones, because it reads the file before every write.
 
 Decisions taken under a node's metadata lock now read the node's attributes, and
-those of its revisions, from disk instead of the cache. A download of a node that
-is marked as processing checks the mark again under the lock: if the blob of the
-upload the mark names is written, or the mark is gone from disk, the mark is
-cleared and the download proceeds. This also repairs nodes that are already stuck
-this way. A mark whose blob is not written yet still refuses the download.
+those of its revisions, from disk instead of the cache.
+
+A download of a node that is marked as processing checks the mark again under
+the lock and repairs a node that is stuck:
+
+- If the mark is gone from disk, it was read from an outdated cache entry.
+- If the blob of the upload the mark names is written, the mark is cleared.
+- If the blob is not written and the upload's session is gone, the upload ended
+  without its blob. The node is reverted to the version before that upload, as
+  the stale nodes command does, or purged if the upload created it.
+
+The storage and data providers now pass a service level `upload_directory` on to
+the storage driver, so it looks for upload sessions where the upload coordinator
+keeps them.
+
+Nodes already stuck this way are repaired on their next download. A node whose
+upload session still exists, or whose upload directory cannot be read, keeps
+refusing the download while its blob is not written.
 
 https://github.com/owncloud/reva/pull/913

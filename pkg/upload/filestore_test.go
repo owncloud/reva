@@ -304,3 +304,28 @@ var _ = Describe("NewFileStoreFromConfig", func() {
 		Expect(fs.opts.DownloadEndpoint).To(Equal("https://dl.example.com/data/"))
 	})
 })
+
+var _ = Describe("DriverConfWithUploadDirectory", func() {
+	It("keeps the driver config without a service level upload directory", func() {
+		conf := map[string]interface{}{"root": "/var/lib/storage"}
+		Expect(DriverConfWithUploadDirectory(conf, "")).To(Equal(conf))
+	})
+
+	It("gives the driver the upload directory the coordinator uses", func() {
+		conf := map[string]interface{}{"root": "/var/lib/storage"}
+		got := DriverConfWithUploadDirectory(conf, "/var/lib/uploads")
+		Expect(got).To(HaveKeyWithValue("upload_directory", "/var/lib/uploads"))
+		Expect(got).To(HaveKeyWithValue("root", "/var/lib/storage"))
+		Expect(conf).ToNot(HaveKey("upload_directory"), "the passed config must not change")
+		Expect(FileStoreFromDriverConf(got, nopLog()).uploadDir).To(Equal(NewFileStoreFromConfig("/var/lib/uploads", conf, nopLog()).uploadDir))
+	})
+
+	It("overrides a different driver upload directory, as the coordinator does", func() {
+		conf := map[string]interface{}{"upload_directory": "/var/lib/driver-uploads"}
+		Expect(DriverConfWithUploadDirectory(conf, "/var/lib/uploads")).To(HaveKeyWithValue("upload_directory", "/var/lib/uploads"))
+	})
+
+	It("works without a driver config", func() {
+		Expect(DriverConfWithUploadDirectory(nil, "/var/lib/uploads")).To(HaveKeyWithValue("upload_directory", "/var/lib/uploads"))
+	})
+})

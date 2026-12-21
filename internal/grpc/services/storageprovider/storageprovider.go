@@ -1330,7 +1330,8 @@ func (s *Service) addMissingStorageProviderID(resourceID *provider.ResourceId, s
 
 func getFS(c *config, evstream events.Stream, log *zerolog.Logger) (storage.FS, error) {
 	if f, ok := registry.NewFuncs[c.Driver]; ok {
-		driverConf := c.Drivers[c.Driver]
+		// the driver looks for upload sessions where the coordinator keeps them
+		driverConf := upload.DriverConfWithUploadDirectory(c.Drivers[c.Driver], c.UploadDirectory)
 		driverConf["mount_id"] = c.MountID // pass the mount id to the driver
 
 		return f(driverConf, evstream, log)

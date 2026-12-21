@@ -877,6 +877,10 @@ func (fs *Decomposedfs) Download(ctx context.Context, ref *provider.Reference, o
 		if !n.Exists {
 			return nil, nil, errtypes.NotFound(filepath.Join(n.ParentID, n.Name))
 		}
+		// an upload may have started since the lock was released
+		if n.IsProcessing(ctx) {
+			return nil, nil, errtypes.ResourceProcessing(ref.String())
+		}
 	}
 	ri, err := n.AsResourceInfo(ctx, rp, nil, []string{"size", "mimetype", "etag"}, true)
 	if err != nil {
