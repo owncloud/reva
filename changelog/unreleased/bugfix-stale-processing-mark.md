@@ -16,4 +16,4 @@ upload the mark names is written, or the mark is gone from disk, the mark is
 cleared and the download proceeds. This also repairs nodes that are already stuck
 this way. A mark whose blob is not written yet still refuses the download.
 
-https://github.com/owncloud/reva/pull/XXXX
+https://github.com/owncloud/reva/pull/913
