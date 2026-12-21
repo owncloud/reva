@@ -78,6 +78,15 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 		Entry("webdav", "/webdav", "/", "/webdav/"),
 	)
 
+	It("keeps Vary values set by earlier middleware", func() {
+		rr := httptest.NewRecorder()
+		rr.Header().Set(net.HeaderVary, "Origin")
+		req := newRequest("/remote.php/webdav", "/", "0", desktopClientProbe)
+
+		Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeTrue())
+		Expect(rr.Header().Values(net.HeaderVary)).To(Equal([]string{"Origin, Prefer"}))
+	})
+
 	It("reports getlastmodified as not found without Prefer: return=minimal", func() {
 		rr := httptest.NewRecorder()
 		req := newRequest("/remote.php/webdav", "/", "0", desktopClientProbe)

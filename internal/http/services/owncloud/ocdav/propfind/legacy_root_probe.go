@@ -113,7 +113,9 @@ func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
 
 	w.Header().Set(net.HeaderDav, "1, 3, extended-mkcol")
 	w.Header().Set(net.HeaderContentType, "application/xml; charset=utf-8")
-	w.Header().Set(net.HeaderVary, net.HeaderPrefer)
+	// keep Vary values set by earlier middleware, like Origin from the cors middleware
+	w.Header().Add(net.HeaderVary, net.HeaderPrefer)
+	w.Header().Set(net.HeaderVary, strings.Join(w.Header().Values(net.HeaderVary), ", "))
 	if returnMinimal {
 		w.Header().Set(net.HeaderPreferenceApplied, "return=minimal")
 	}

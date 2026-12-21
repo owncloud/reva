@@ -57,13 +57,16 @@ var _ = Describe("legacy root probe", func() {
 			Expect(err).ToNot(HaveOccurred())
 			return handler
 		}
-		serve = func(handler global.Service, path string) *httptest.ResponseRecorder {
+		serveWithDepth = func(handler global.Service, path, depth string) *httptest.ResponseRecorder {
 			req := httptest.NewRequest("PROPFIND", path, strings.NewReader(probe)).WithContext(ctx)
-			req.Header.Set(net.HeaderDepth, "0")
+			req.Header.Set(net.HeaderDepth, depth)
 			req.Header.Set(net.HeaderPrefer, "return=minimal")
 			rr := httptest.NewRecorder()
 			handler.Handler().ServeHTTP(rr, req)
 			return rr
+		}
+		serve = func(handler global.Service, path string) *httptest.ResponseRecorder {
+			return serveWithDepth(handler, path, "0")
 		}
 	)
 
@@ -98,18 +101,18 @@ var _ = Describe("legacy root probe", func() {
 		Entry("at /webdav/", "/webdav/"),
 	)
 
-	It("is passed on to the regular handler when resolving legacy root properties is enabled", func() {
-		rr := serve(newHandler(true), "/remote.php/webdav/")
+	DescribeTable("is passed on to the regular handler",
+		func(resolveLegacyRootProperties bool, path, depth string) {
+			rr := serveWithDepth(newHandler(resolveLegacyRootProperties), path, depth)
 
-		// no spaces are mocked, so the regular handler answers with not found
-		Expect(rr).To(HaveHTTPStatus(http.StatusNotFound))
-		client.AssertCalled(GinkgoT(), "ListStorageSpaces", mock.Anything, mock.Anything)
-	})
-
-	It("is not answered at the root of the new dav endpoint", func() {
-		rr := serve(newHandler(false), "/remote.php/dav/files/username/")
-
-		Expect(rr).To(HaveHTTPStatus(http.StatusNotFound))
-		client.AssertCalled(GinkgoT(), "ListStorageSpaces", mock.Anything, mock.Anything)
-	})
+			// no spaces are mocked, so the regular handler answers with not found
+			Expect(rr).To(HaveHTTPStatus(http.StatusNotFound))
+			client.AssertCalled(GinkgoT(), "ListStorageSpaces", mock.Anything, mock.Anything)
+		},
+		Entry("when resolving legacy root properties is enabled, at /remote.php/webdav/", true, "/remote.php/webdav/", "0"),
+		Entry("when resolving legacy root properties is enabled, at /webdav/", true, "/webdav/", "0"),
+		Entry("with Depth 1 at /remote.php/webdav/", false, "/remote.php/webdav/", "1"),
+		Entry("for a sub path of /remote.php/webdav/", false, "/remote.php/webdav/Documents/", "0"),
+		Entry("at the root of the new dav endpoint", false, "/remote.php/dav/files/username/", "0"),
+	)
 })
