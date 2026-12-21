@@ -209,9 +209,12 @@ func (b MessagePackBackend) loadAttributes(ctx context.Context, path string, sou
 	ctx, span := tracer.Start(ctx, "loadAttributes")
 	defer span.End()
 	attribs := map[string][]byte{}
-	err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
-	if err == nil {
-		return attribs, err
+	var err error
+	if !readsUnderLock(ctx, path) {
+		err = b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
+		if err == nil {
+			return attribs, err
+		}
 	}
 
 	metaPath := b.MetadataPath(path)

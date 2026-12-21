@@ -55,10 +55,12 @@ func (XattrsBackend) Name() string { return "xattrs" }
 // No file locking is involved here as reading a single xattr is
 // considered to be atomic.
 func (b XattrsBackend) Get(ctx context.Context, path, key string) ([]byte, error) {
-	attribs := map[string][]byte{}
-	err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
-	if err == nil && len(attribs[key]) > 0 {
-		return attribs[key], err
+	if !readsUnderLock(ctx, path) {
+		attribs := map[string][]byte{}
+		err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
+		if err == nil && len(attribs[key]) > 0 {
+			return attribs[key], err
+		}
 	}
 
 	return xattr.Get(path, key)
@@ -130,6 +132,10 @@ func (b XattrsBackend) All(ctx context.Context, path string) (map[string][]byte,
 func (b XattrsBackend) getAll(ctx context.Context, path string, skipCache, acquireLock bool) (map[string][]byte, error) {
 	attribs := map[string][]byte{}
 
+	if readsUnderLock(ctx, path) {
+		// the caller holds the lock, taking it again would wait for ourselves
+		skipCache, acquireLock = true, false
+	}
 	if !skipCache {
 		err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
 		if err == nil {
