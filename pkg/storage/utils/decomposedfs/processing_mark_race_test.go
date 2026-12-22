@@ -6,7 +6,6 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +24,7 @@ import (
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/tree"
 	"github.com/owncloud/reva/v2/pkg/store"
+	"github.com/owncloud/reva/v2/pkg/utils"
 	"github.com/pkg/xattr"
 	"github.com/rs/zerolog"
 	"github.com/shamaton/msgpack/v2"
@@ -38,6 +38,8 @@ var markRaceBackends = []string{"messagepack", "xattrs"}
 type blobIndex struct {
 	mu    sync.Mutex
 	blobs map[string]int64
+	// failDownloads makes Download fail as a blobstore that is not reachable does
+	failDownloads atomic.Bool
 }
 
 func blobKey(n *node.Node) string { return n.SpaceID + "/" + n.BlobID }
@@ -65,6 +67,9 @@ func (b *blobIndex) UploadFromReader(n *node.Node, r io.Reader, _ int64) error {
 }
 
 func (b *blobIndex) Download(n *node.Node) (io.ReadCloser, error) {
+	if b.failDownloads.Load() {
+		return nil, fmt.Errorf("blobstore unavailable")
+	}
 	b.mu.Lock()
 	size, ok := b.blobs[blobKey(n)]
 	b.mu.Unlock()
@@ -84,9 +89,11 @@ func (b *blobIndex) Delete(n *node.Node) error {
 	return nil
 }
 
-func withBlobIndex(a *aspects.Aspects) {
-	lu := a.Lookup.(*lookup.Lookup)
-	a.Tree = tree.New(lu, &blobIndex{blobs: map[string]int64{}}, lu.Options, store.Create(), &zerolog.Logger{})
+func withBlobstore(bs tree.Blobstore) func(*aspects.Aspects) {
+	return func(a *aspects.Aspects) {
+		lu := a.Lookup.(*lookup.Lookup)
+		a.Tree = tree.New(lu, bs, lu.Options, store.Create(), &zerolog.Logger{})
+	}
 }
 
 type markRaceEnv struct {
@@ -96,6 +103,7 @@ type markRaceEnv struct {
 	path    string
 	key     string
 	shared  cache.FileMetadataCache
+	blobs   *blobIndex
 
 	readStats string
 }
@@ -104,16 +112,17 @@ type markRaceEnv struct {
 // system storage, has versioning disabled and a shared file metadata cache.
 func newMarkRaceEnv(t *testing.T, backend string) *markRaceEnv {
 	t.Helper()
+	blobs := &blobIndex{blobs: map[string]int64{}}
 	env, err := helpers.NewTestEnv(map[string]interface{}{
 		"metadata_backend":   backend,
 		"disable_versioning": true,
 		"filemetadatacache":  map[string]interface{}{"cache_store": "memory", "cache_database": uuid.NewString()},
-	}, withRealPermissions, withBlobIndex)
+	}, withRealPermissions, withBlobstore(blobs))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(env.Cleanup)
-	// the upload coordinator keeps its sessions here
+	// as in production, where the upload coordinator keeps its sessions there
 	if err := os.MkdirAll(env.Options.UploadDirectory, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +148,7 @@ func newMarkRaceEnv(t *testing.T, backend string) *markRaceEnv {
 		path:    n.InternalPath(),
 		key:     key,
 		shared:  cache.GetFileMetadataCache(env.Options.FileMetadataCache),
+		blobs:   blobs,
 	}
 	if err := e.upload(false); err != nil {
 		t.Fatal(err)
@@ -146,15 +156,9 @@ func newMarkRaceEnv(t *testing.T, backend string) *markRaceEnv {
 	return e
 }
 
-// upload runs one complete upload the way the upload coordinator does, which keeps
-// the session's info file until the upload is committed.
+// upload runs one complete upload the way the upload coordinator does.
 func (e *markRaceEnv) upload(nodeExisted bool) error {
 	sessionID := uuid.NewString()
-	info := filepath.Join(e.env.Options.UploadDirectory, sessionID+".info")
-	if err := os.WriteFile(info, []byte("{}"), 0600); err != nil {
-		return err
-	}
-	defer os.Remove(info)
 	if err := e.prepare(sessionID, nodeExisted); err != nil {
 		return err
 	}
@@ -171,14 +175,6 @@ func (e *markRaceEnv) prepare(sessionID string, nodeExisted bool) error {
 		Size:        int64(len(sessionID)),
 	})
 	return err
-}
-
-// keepSession creates the info file the upload coordinator keeps while an upload runs.
-func (e *markRaceEnv) keepSession(t *testing.T, sessionID string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(e.env.Options.UploadDirectory, sessionID+".info"), []byte("{}"), 0600); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // diskAttr reads an attribute of the node from where it is stored, bypassing every cache.
@@ -209,6 +205,17 @@ func xattrUnset(err error) bool {
 
 func (e *markRaceEnv) diskStatus(t *testing.T) string {
 	return e.diskAttr(t, prefixes.StatusPrefix)
+}
+
+// statProcessing reports whether a stat of the node says it is processing, as ocdav
+// reads it before a GET.
+func (e *markRaceEnv) statProcessing(t *testing.T) bool {
+	t.Helper()
+	ri, err := e.env.Fs.GetMD(e.env.Ctx, e.ref, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return utils.ReadPlainFromOpaque(ri.GetOpaque(), "status") == "processing"
 }
 
 func (e *markRaceEnv) download() error {
@@ -379,43 +386,128 @@ func TestDownloadAfterStaleProcessingCacheEntry(t *testing.T) {
 	}
 }
 
-// TestDownloadRevertsUploadThatEndedWithoutBlob: an upload that ended without writing
-// its blob, e.g. refused as superseded on a stale cache entry, and whose session is
-// gone, left its mark and its blob id on the node. The download restores the version
-// before it.
-func TestDownloadRevertsUploadThatEndedWithoutBlob(t *testing.T) {
+// TestDownloadKeepsMarkOfUploadThatEndedWithoutBlob: an upload that ended without
+// writing its blob left its mark and its blob id on the node. Nothing a read can see
+// proves it ended, so the download stays refused and the node unchanged; the stale
+// nodes command reverts it.
+func TestDownloadKeepsMarkOfUploadThatEndedWithoutBlob(t *testing.T) {
 	for _, backend := range markRaceBackends {
 		t.Run(backend, func(t *testing.T) {
 			e := newMarkRaceEnv(t, backend)
-			before := e.diskAttr(t, prefixes.BlobIDAttr)
-			if err := e.prepare(uuid.NewString(), true); err != nil {
+			sessionID := uuid.NewString()
+			if err := e.prepare(sessionID, true); err != nil {
 				t.Fatal(err)
 			}
 
-			if err := e.download(); err != nil {
-				t.Fatalf("download of a node whose upload ended without its blob failed: %v", err)
+			err := e.download()
+			if _, ok := err.(errtypes.IsResourceProcessing); !ok {
+				t.Errorf("expected ResourceProcessing, got %v", err)
 			}
-			if got := e.diskAttr(t, prefixes.BlobIDAttr); got != before {
-				t.Errorf("the version before the upload was not restored: blob id %q, want %q", got, before)
+			if disk := e.diskStatus(t); disk != node.ProcessingStatus+sessionID {
+				t.Errorf("mark changed by a download: %q", disk)
 			}
-			if disk := e.diskStatus(t); disk != "" {
-				t.Errorf("mark still on disk: %q", disk)
-			}
-			if err := e.upload(true); err != nil {
-				t.Errorf("next upload failed: %v", err)
+			if blobID := e.diskAttr(t, prefixes.BlobIDAttr); blobID != sessionID {
+				t.Errorf("node changed by a download: blob id %q, want %q", blobID, sessionID)
 			}
 		})
 	}
 }
 
-// TestDownloadOfUploadInProgressStaysRefused: while an upload's session exists and its
-// blob is not written, the mark is real and reads must keep being refused.
+// TestDownloadKeepsTouchFileProcessingMark: TouchFile can mark a new file as
+// processing without an upload. A download must not touch that file.
+func TestDownloadKeepsTouchFileProcessingMark(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			ref := &provider.Reference{ResourceId: e.env.SpaceRootRes, Path: "./export.zip"}
+			if _, err := e.env.Fs.TouchFile(e.env.Ctx, ref, true, ""); err != nil {
+				t.Fatal(err)
+			}
+
+			_, rc, err := e.env.Fs.Download(e.env.Ctx, ref, func(*provider.ResourceInfo) bool { return true })
+			if rc != nil {
+				_ = rc.Close()
+			}
+			if _, ok := err.(errtypes.IsResourceProcessing); !ok {
+				t.Errorf("expected ResourceProcessing for a file marked by TouchFile, got %v", err)
+			}
+			n, err := e.env.Lookup.NodeFromResource(e.env.Ctx, ref)
+			if err != nil || !n.Exists {
+				t.Fatalf("file marked by TouchFile is gone after a download: %v", err)
+			}
+		})
+	}
+}
+
+// TestDownloadKeepsLeakedMarkWhileBlobstoreFails: if the blob of a leaked mark cannot
+// be read right now, nothing proves it is written. The download stays refused and the
+// node unchanged.
+func TestDownloadKeepsLeakedMarkWhileBlobstoreFails(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			blobID := e.diskAttr(t, prefixes.BlobIDAttr)
+			if err := e.env.Lookup.MetadataBackend().Set(e.env.Ctx, e.path, prefixes.StatusPrefix, []byte(node.ProcessingStatus+blobID)); err != nil {
+				t.Fatal(err)
+			}
+			e.blobs.failDownloads.Store(true)
+
+			err := e.download()
+			if _, ok := err.(errtypes.IsResourceProcessing); !ok {
+				t.Errorf("expected ResourceProcessing while the blobstore fails, got %v", err)
+			}
+			if got := e.diskAttr(t, prefixes.BlobIDAttr); got != blobID {
+				t.Errorf("node changed while the blobstore fails: blob id %q, want %q", got, blobID)
+			}
+
+			e.blobs.failDownloads.Store(false)
+			if err := e.download(); err != nil {
+				t.Errorf("download once the blobstore is back failed: %v", err)
+			}
+		})
+	}
+}
+
+// TestStatAfterStaleProcessingCacheEntry: a stale processing view in the cache while
+// the disk is clean must not make a stat report processing, which makes ocdav refuse
+// the GET with 425.
+func TestStatAfterStaleProcessingCacheEntry(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			stale := e.attrs(t)
+			stale[prefixes.StatusPrefix] = []byte(node.ProcessingStatus + string(stale[prefixes.BlobIDAttr]))
+			e.pushStale(t, stale)
+
+			if e.statProcessing(t) {
+				t.Errorf("stat reports processing for a node whose mark is gone from disk")
+			}
+		})
+	}
+}
+
+// TestStatOfUploadInProgress: while an upload is in progress, a stat reports it.
+func TestStatOfUploadInProgress(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			if err := e.prepare(uuid.NewString(), true); err != nil {
+				t.Fatal(err)
+			}
+			if !e.statProcessing(t) {
+				t.Errorf("stat does not report the upload in progress")
+			}
+		})
+	}
+}
+
+// TestDownloadOfUploadInProgressStaysRefused: while an upload's blob is not written,
+// the mark is real and reads must keep being refused.
 func TestDownloadOfUploadInProgressStaysRefused(t *testing.T) {
 	for _, backend := range markRaceBackends {
 		t.Run(backend, func(t *testing.T) {
 			e := newMarkRaceEnv(t, backend)
 			sessionID := uuid.NewString()
-			e.keepSession(t, sessionID)
 			if err := e.prepare(sessionID, true); err != nil {
 				t.Fatal(err)
 			}
@@ -428,26 +520,5 @@ func TestDownloadOfUploadInProgressStaysRefused(t *testing.T) {
 				t.Errorf("mark of the upload in progress changed: %q", disk)
 			}
 		})
-	}
-}
-
-// TestDownloadWithoutUploadDirectoryKeepsMark: without the upload directory nothing
-// tells whether the upload's session is gone, so its node must not be reverted.
-func TestDownloadWithoutUploadDirectoryKeepsMark(t *testing.T) {
-	e := newMarkRaceEnv(t, "messagepack")
-	sessionID := uuid.NewString()
-	if err := e.prepare(sessionID, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(e.env.Options.UploadDirectory); err != nil {
-		t.Fatal(err)
-	}
-
-	err := e.download()
-	if _, ok := err.(errtypes.IsResourceProcessing); !ok {
-		t.Errorf("expected ResourceProcessing without an upload directory, got %v", err)
-	}
-	if disk := e.diskStatus(t); disk != node.ProcessingStatus+sessionID {
-		t.Errorf("mark changed without an upload directory: %q", disk)
 	}
 }

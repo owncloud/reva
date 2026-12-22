@@ -56,3 +56,25 @@ func readsUnderLock(ctx context.Context, path string) bool {
 	}
 	return false
 }
+
+type storedReadsKey struct{}
+
+// ContextWithStoredRead makes reads of the node at path made with the returned
+// context read what is stored, without the lock. What they read is not put into the
+// cache: without the lock that could overwrite a newer entry, see
+// ContextWithLockedNode.
+func ContextWithStoredRead(ctx context.Context, path string) context.Context {
+	return context.WithValue(ctx, storedReadsKey{}, filepath.Clean(path))
+}
+
+// readsStored reports whether reads of path made with ctx skip the cache, and
+// whether what they read may be put into the cache.
+func readsStored(ctx context.Context, path string) (skipCache, mayCache bool) {
+	if readsUnderLock(ctx, path) {
+		return true, true
+	}
+	if p, _ := ctx.Value(storedReadsKey{}).(string); p != "" && p == filepath.Clean(path) {
+		return true, false
+	}
+	return false, true
+}

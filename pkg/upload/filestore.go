@@ -85,22 +85,6 @@ func FileStoreFromDriverConf(driverConf map[string]interface{}, log *zerolog.Log
 	return newFileStoreWithTokens(filepath.Join(root, "uploads"), driverConf, log)
 }
 
-// DriverConfWithUploadDirectory returns the driver config to use with a service
-// level upload_directory. The coordinator keeps its sessions in uploadDir when it
-// is set, so a driver that checks whether a session still exists, like
-// decomposedfs, has to look there too. driverConf is not modified.
-func DriverConfWithUploadDirectory(driverConf map[string]interface{}, uploadDir string) map[string]interface{} {
-	if uploadDir == "" {
-		return driverConf
-	}
-	conf := make(map[string]interface{}, len(driverConf)+1)
-	for k, v := range driverConf {
-		conf[k] = v
-	}
-	conf["upload_directory"] = uploadDir
-	return conf
-}
-
 // NewFileStoreFromConfig builds a FileStore staging uploads in uploadDir when
 // set, falling back to the active driver config. This allows drivers that have
 // no local root (e.g. KW) to still get a coordinator by setting

@@ -890,30 +890,32 @@ func (fs *Decomposedfs) IsOrphaned(ctx context.Context, ref *provider.Reference)
 }
 
 // clearStaleProcessing reports whether the processing mark n was read with is stale,
-// and repairs a node with a stale mark. CommitUpload writes the blob before it
-// clears the mark, so a mark whose blob is written was left behind, and a mark that
-// is gone from disk was read from an outdated cache entry. A mark whose blob is not
-// written belongs to an upload in progress as long as its session exists. Once the
-// session is gone, the upload ended without writing its blob, and its node is
-// reverted as the upload's rollback should have done.
+// and clears a stale mark. CommitUpload writes the blob before it clears the mark,
+// so a mark whose blob is written was left behind, and a mark that is gone from disk
+// was read from an outdated cache entry. Any other mark is kept: a mark without a
+// session id, like the one TouchFile sets, a mark whose blob is not written, and a
+// mark whose blob cannot be read right now. An upload that ended without writing its
+// blob is reverted by the stale nodes command, not by a read.
 func (fs *Decomposedfs) clearStaleProcessing(ctx context.Context, n *node.Node) bool {
 	log := appctx.GetLogger(ctx).With().Str("nodeid", n.ID).Logger()
 
 	// Without the lock first: an upload in progress, the usual reason for a mark, has
-	// a session and no blob yet, and is refused without waiting for the lock it may hold.
+	// no blob yet, and is refused without waiting for the lock it may hold.
+	sessionID, err := n.ProcessingID(ctx)
+	if err != nil || sessionID == "" {
+		return false
+	}
 	var checked *checkedBlob
-	if sessionID, err := n.ProcessingID(ctx); err == nil && sessionID == n.BlobID {
+	if sessionID == n.BlobID {
 		checked = &checkedBlob{id: n.BlobID, size: n.Blobsize, written: fs.blobWritten(n.SpaceID, n.ID, n.BlobID, n.Blobsize)}
 		if !checked.written {
-			if gone, err := fs.sessionGone(sessionID); err != nil || !gone {
-				log.Debug().Err(err).Str("sessionid", sessionID).Msg("refusing to read a node an upload is in progress for")
-				return false
-			}
+			log.Debug().Str("sessionid", sessionID).Msg("refusing to read a node whose upload has not written its blob")
+			return false
 		}
 	}
 
 	stale := false
-	err := fs.withNodeLock(ctx, n, func(ctx context.Context) error {
+	err = fs.withNodeLock(ctx, n, func(ctx context.Context) error {
 		sessionID, err := n.ProcessingID(ctx)
 		switch {
 		case metadata.IsAttrUnset(err):
@@ -921,6 +923,8 @@ func (fs *Decomposedfs) clearStaleProcessing(ctx context.Context, n *node.Node) 
 			return nil
 		case err != nil:
 			return err
+		case sessionID == "":
+			return nil // a mark without an upload, e.g. set by TouchFile
 		}
 		blobID, size, err := fs.lu.ReadBlobIDAndSizeAttr(ctx, n.InternalPath(), nil)
 		if err != nil {
@@ -930,34 +934,18 @@ func (fs *Decomposedfs) clearStaleProcessing(ctx context.Context, n *node.Node) 
 			return nil // the node does not hold this upload's blob
 		}
 		// A blob does not change once written, so a check of the same blob without the
-		// lock still holds; only a commit writes one, and it needs the session.
+		// lock still holds.
 		written := checked != nil && checked.id == blobID && checked.size == size && checked.written
-		if !written && (checked == nil || checked.id != blobID || checked.size != size) {
+		if !written {
 			written = fs.blobWritten(n.SpaceID, n.ID, blobID, size)
 		}
-		if written {
-			if err := fs.clearProcessingLocked(ctx, n, sessionID); err != nil {
-				return err
-			}
-			log.Warn().Str("sessionid", sessionID).Msg("cleared the processing mark of an upload whose blob is written")
-			stale = true
-			return nil
+		if !written {
+			return nil // not written, or not readable right now
 		}
-		gone, err := fs.sessionGone(sessionID)
-		if err != nil {
+		if err := fs.clearProcessingLocked(ctx, n, sessionID); err != nil {
 			return err
 		}
-		if !gone {
-			return nil // the upload is still in progress
-		}
-		// The upload ended without writing its blob, e.g. it was refused as superseded
-		// on an outdated cache entry, and its rollback did not see its mark. Revert it as
-		// revertStale does for the stale nodes command: restore the version it replaced,
-		// or purge a node it created.
-		if err := fs.revertOwnedLocked(ctx, n, sessionID, true); err != nil {
-			return err
-		}
-		log.Warn().Str("sessionid", sessionID).Msg("reverted the node of an upload that ended without writing its blob")
+		log.Warn().Str("sessionid", sessionID).Msg("cleared the processing mark of an upload whose blob is written")
 		stale = true
 		return nil
 	})
@@ -975,28 +963,10 @@ type checkedBlob struct {
 	written bool
 }
 
-// sessionGone reports whether the upload session no longer exists. The upload
-// coordinator keeps a session's info file in the upload directory until the upload
-// is committed or rolled back. A missing upload directory says nothing about the
-// session, so it does not count as gone.
-func (fs *Decomposedfs) sessionGone(sessionID string) (bool, error) {
-	if _, err := os.Stat(fs.o.UploadDirectory); err != nil {
-		return false, err
-	}
-	_, err := os.Stat(filepath.Join(fs.o.UploadDirectory, sessionID+".info"))
-	switch {
-	case err == nil:
-		return false, nil
-	case errors.Is(err, os.ErrNotExist):
-		return true, nil
-	default:
-		return false, err
-	}
-}
-
-// blobWritten reports whether the blob is written. The s3ng blobstore refuses to
-// open a blob of another size. The ocis blobstore writes a blob to a temporary file
-// and renames it into place, so a blob it can open is complete.
+// blobWritten reports whether the blob is known to be written: only a blob that can
+// be opened counts, any error, also a transient one, does not. The s3ng blobstore
+// refuses to open a blob of another size. The ocis blobstore writes a blob to a
+// temporary file and renames it into place, so a blob it can open is complete.
 func (fs *Decomposedfs) blobWritten(spaceID, nodeID, blobID string, size int64) bool {
 	if blobID == "" {
 		return false

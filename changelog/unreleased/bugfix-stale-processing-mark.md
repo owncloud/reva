@@ -12,21 +12,15 @@ add new ones, because it reads the file before every write.
 Decisions taken under a node's metadata lock now read the node's attributes, and
 those of its revisions, from disk instead of the cache.
 
-A download of a node that is marked as processing checks the mark again under
-the lock and repairs a node that is stuck:
+A node that the cache shows as processing is checked against the stored mark, so
+a mark that is gone from disk no longer makes a stat, a WebDAV GET, a move or a
+delete refuse the node.
 
-- If the mark is gone from disk, it was read from an outdated cache entry.
-- If the blob of the upload the mark names is written, the mark is cleared.
-- If the blob is not written and the upload's session is gone, the upload ended
-  without its blob. The node is reverted to the version before that upload, as
-  the stale nodes command does, or purged if the upload created it.
-
-The storage and data providers now pass a service level `upload_directory` on to
-the storage driver, so it looks for upload sessions where the upload coordinator
-keeps them.
-
-Nodes already stuck this way are repaired on their next download. A node whose
-upload session still exists, or whose upload directory cannot be read, keeps
-refusing the download while its blob is not written.
+A download of a node that is still marked as processing on disk clears the mark
+if the blob of the upload it names is written. It keeps the mark, and refuses the
+download, if the blob is not written or cannot be read right now, and for a mark
+without an upload, like the one TouchFile sets. Nodes whose upload ended without
+writing its blob are reverted by `ocis storage-users uploads delete-stale-nodes`,
+not by a download.
 
 https://github.com/owncloud/reva/pull/913

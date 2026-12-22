@@ -1262,7 +1262,18 @@ func (n *Node) UnmarkProcessing(ctx context.Context, uploadID string) error {
 // IsProcessing returns true if the node is currently being processed
 func (n *Node) IsProcessing(ctx context.Context) bool {
 	v, err := n.XattrString(ctx, prefixes.StatusPrefix)
-	return err == nil && strings.HasPrefix(v, ProcessingStatus)
+	if err != nil || !strings.HasPrefix(v, ProcessingStatus) {
+		return false
+	}
+	// The cached attributes can be older than the stored ones: a reader that missed
+	// the cache may have put the state from before a commit cleared the mark into
+	// it. Confirm the mark with what is stored, without caching what is read.
+	attrs, err := n.lu.MetadataBackend().All(metadata.ContextWithStoredRead(ctx, n.InternalPath()), n.InternalPath())
+	if err != nil {
+		return true
+	}
+	n.xattrsCache = attrs
+	return strings.HasPrefix(string(attrs[prefixes.StatusPrefix]), ProcessingStatus)
 }
 
 // OwnProcessingMark returns status if it is the mark of the upload that wrote

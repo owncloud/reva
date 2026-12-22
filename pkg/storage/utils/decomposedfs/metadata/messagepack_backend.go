@@ -210,7 +210,8 @@ func (b MessagePackBackend) loadAttributes(ctx context.Context, path string, sou
 	defer span.End()
 	attribs := map[string][]byte{}
 	var err error
-	if !readsUnderLock(ctx, path) {
+	skipCache, mayCache := readsStored(ctx, path)
+	if !skipCache {
 		err = b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
 		if err == nil {
 			return attribs, err
@@ -263,6 +264,9 @@ func (b MessagePackBackend) loadAttributes(ctx context.Context, path string, sou
 		return nil, err
 	}
 
+	if !mayCache {
+		return attribs, nil
+	}
 	_, subspan := tracer.Start(ctx, "metaCache.PushToCache")
 	err = b.metaCache.PushToCache(b.cacheKey(path), attribs)
 	subspan.End()
