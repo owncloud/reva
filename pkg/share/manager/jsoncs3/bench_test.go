@@ -572,9 +572,9 @@ func BenchmarkGhosts(b *testing.B) {
 	})
 
 	// after-grace: the grace period is over. Each iteration first makes 20
-	// new ghosts (not measured), then lists. Today the listing removes the
-	// ghosts. A design that removes them in the background moves this work
-	// out of the listing.
+	// new ghosts (not measured), then lists and runs the background cleanup.
+	// The listing or the cleanup removes the ghosts. Without the removal, the
+	// ghosts pile up in the group document, and each listing reads more.
 	b.Run("after-grace", func(b *testing.B) {
 		b.ReportAllocs()
 		f := newBenchFixture(b)
@@ -591,6 +591,7 @@ func BenchmarkGhosts(b *testing.B) {
 			makeGhosts(b, f, seeder, 1000+i*ghosts)
 			b.StartTimer()
 			mustListReceived(b, m, ctx, exactly(1))
+			runBackgroundCleanup(m)
 		}
 		b.StopTimer()
 		f.counts.report(b, b.N)
@@ -599,8 +600,10 @@ func BenchmarkGhosts(b *testing.B) {
 
 // BenchmarkExpired lists the received shares of a user with 10 valid shares
 // and 10 expired shares. Each iteration first adds 10 new expired shares (not
-// measured), then lists. Today the listing removes the expired shares and
-// publishes one ShareExpired event for each.
+// measured), then lists and runs the background cleanup. The listing or the
+// cleanup removes the expired shares and publishes one ShareExpired event for
+// each. Without the removal, the expired shares pile up in the space
+// documents, and each listing reads more.
 func BenchmarkExpired(b *testing.B) {
 	const valid, expiredShares = 10, 10
 	b.ReportAllocs()
@@ -624,6 +627,7 @@ func BenchmarkExpired(b *testing.B) {
 		}
 		b.StartTimer()
 		mustListReceived(b, m, ctx, exactly(valid))
+		runBackgroundCleanup(m)
 	}
 	b.StopTimer()
 	f.counts.report(b, b.N)

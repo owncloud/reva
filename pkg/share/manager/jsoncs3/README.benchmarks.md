@@ -9,11 +9,12 @@ change of the caches.
 | File | Content |
 |---|---|
 | `bench_test.go` | the scenarios. They use only the `share.Manager` methods |
-| `bench_shim_test.go` | the constructor and the fields of `jsoncs3.Manager`. If a commit changes them, change only this file |
-| `bench_fakes_test.go` | `casStorage`, `countingStorage` and `countingStream` |
-| `bench_casstorage_test.go`, `bench_storage_test.go` | tests of the fakes |
+| `bench_shim_test.go` | the constructor, the fields and the background work of `jsoncs3.Manager`. If a commit changes them, change only this file |
+| `bench_fakes_test.go` | `countingStorage` and `countingStream` |
+| `bench_storage_test.go` | tests of the fakes |
+| `testhelpers/casstorage.go` | `CASStorage`, with its tests in `testhelpers/casstorage_test.go` |
 
-`casStorage` is an in-memory storage with a correct CAS check. It checks the
+`CASStorage` is an in-memory storage with a correct CAS check. It checks the
 conditions and writes in one step. It refuses an If-Match on a missing file,
 and it gives each write a new etag. `metadata.Disk` does neither, so it cannot
 prove that no change gets lost.
@@ -35,8 +36,8 @@ implementation cannot look fast.
 | `LargeSpace/list-cold`, `/list-warm`, `/update` | one space with 1,000 shares | 3, 5 |
 | `Pods/pods=2`, `/pods=10` | many pods share and unshare in the same space. A new pod then checks the space document, `created.json` and the received shares. `lost` must be 0 | 1 to 3 |
 | `Ghosts/in-grace` | a listing with 20 stale group entries, inside the grace period | 4 |
-| `Ghosts/after-grace` | the same after the grace period. Today the listing removes the entries | 4 |
-| `Expired` | a listing with 10 valid and 10 expired shares. Today the listing removes the expired shares and publishes the events | 4 |
+| `Ghosts/after-grace` | the same after the grace period, then one run of the background cleanup. The listing or the cleanup removes the entries | 4 |
+| `Expired` | a listing with 10 valid and 10 expired shares, then one run of the background cleanup. The listing or the cleanup removes the expired shares and publishes the events | 4 |
 | `AcceptGroupShare` | one group share, then 50 members accept it, 10 at the same time. With auto-accept, the frontend does this | 2 |
 | `ListCreated/warm`, `/cold` | `ListShares` of a user with 100 created shares in 10 spaces | 1, 3 |
 
@@ -56,10 +57,14 @@ implementation cannot look fast.
 A `cold` value includes 3 `other` calls for the start of the pod
 (`MakeDirIfNotExist` of `storages`, `users` and `groups`).
 
-The counts include background work that runs during the measured time. A
-design that moves work to the background can thus show it later, in the next
-iteration, or not at all. Check `events/op` and the counts of `Expired` and
-`Ghosts/after-grace` with this in mind.
+The counts include background work that runs during the measured time. The
+cleanup loop of a manager waits one `CleanupInterval` (default 1 minute), so it
+does not run inside the measured time. For this reason, `Expired` and
+`Ghosts/after-grace` call `runBackgroundCleanup` (`bench_shim_test.go`) after
+each listing. Without this call, the cleanup work is not in the counts, and
+the stale entries pile up: `allocs/op` then grows with `b.N`. Check that
+`events/op` of `Expired` is 10 and that `allocs/op` does not change with
+`-benchtime`.
 
 ## Settings
 
@@ -79,7 +84,8 @@ iteration, or not at all. Check `events/op` and the counts of `Expired` and
 
 2. Copy the `bench_*_test.go` files into the old worktree, if the old commit
    does not have them. If the old commit has a different constructor, change
-   `bench_shim_test.go` there.
+   `bench_shim_test.go` there. If the old commit has no cleanup loop, make
+   `closeBenchManager` and `runBackgroundCleanup` do nothing there.
 3. Run the benchmarks in each worktree with the same settings:
 
    ```bash
