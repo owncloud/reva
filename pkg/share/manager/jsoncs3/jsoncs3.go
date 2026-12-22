@@ -928,13 +928,38 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 	// stale group shares. The workers below only read it.
 	groupsOfShare := map[string][]string{}
 
+	// Read the share lists of the groups and the received states of the user
+	// at the same time. Read one after the other, a user in many groups waits
+	// one storage round trip for each group. MaxConcurrency limits the reads,
+	// as it limits the reads of the spaces below.
+	groupLists := make([]map[string]sharecache.SpaceShareIDs, len(user.Groups))
+	var spaces map[string]*receivedsharecache.Space
+	reads := make([]func() error, 0, len(user.Groups)+1)
+	for i, group := range user.Groups {
+		reads = append(reads, func() error {
+			list, err := m.GroupReceivedCache.List(ctx, group)
+			if err != nil {
+				return nil // ignore error, cache will be updated on next read
+			}
+			groupLists[i] = list
+			return nil
+		})
+	}
+	reads = append(reads, func() error {
+		var err error
+		spaces, err = m.UserReceivedStates.List(ctx, user.Id.OpaqueId)
+		return err
+	})
+	if m.MaxConcurrency > 0 {
+		limitAll(m.MaxConcurrency, reads)
+	}
+	if err := runAll(reads...); err != nil {
+		return nil, err
+	}
+
 	// first collect all spaceids the user has access to as a group member
-	for _, group := range user.Groups {
-		list, err := m.GroupReceivedCache.List(ctx, group)
-		if err != nil {
-			continue // ignore error, cache will be updated on next read
-		}
-		for ssid, spaceShareIDs := range list {
+	for i, group := range user.Groups {
+		for ssid, spaceShareIDs := range groupLists[i] {
 			// add a pending entry, the state will be updated
 			// when reading the received shares below if they have already been accepted or denied
 			var rs *receivedsharecache.Space
@@ -956,10 +981,6 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 	}
 
 	// add all spaces the user has receved shares for, this includes mount points and share state for groups
-	spaces, err := m.UserReceivedStates.List(ctx, user.Id.OpaqueId)
-	if err != nil {
-		return nil, err
-	}
 	for ssid, rspace := range spaces {
 		if rs, ok := ssids[ssid]; ok {
 			for shareid, state := range rspace.States {
@@ -1127,7 +1148,7 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 		rss = append(rss, rs)
 	}
 
-	err = g.Wait()
+	err := g.Wait()
 	m.expireShares(ctx, expiredShares)
 	if err != nil {
 		span.RecordError(err)
