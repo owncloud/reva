@@ -1,6 +1,7 @@
 package jsoncs3
 
 import (
+	"context"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -41,4 +42,22 @@ func TestListReceivedSharesReadsTheGroupsInParallel(t *testing.T) {
 			g.Expect(atomic.LoadInt32(&fs.max)).To(Equal(tc.wantPeak))
 		})
 	}
+}
+
+// Break: a read in the parallel step panics on a null entry in received.json.
+// The panic is in a goroutine of runAll, out of reach of the gRPC recovery
+// interceptor, so it stops the sharing service.
+func TestListReceivedSharesReturnsAnErrorWhenAReadPanics(t *testing.T) {
+	g := NewWithT(t)
+	f := newBatchFixture(t)
+	ctx := context.Background()
+	g.Expect(f.storage.MakeDirIfNotExist(ctx, "/users/member")).To(Succeed())
+	g.Expect(f.storage.SimpleUpload(ctx, "/users/member/received.json",
+		[]byte(`{"Spaces":{"storageid$spaceid":null}}`))).To(Succeed())
+	m, err := New(f.storage, nil, 0, nopStream{}, 0)
+	g.Expect(err).ToNot(HaveOccurred())
+
+	_, err = m.ListReceivedShares(ctxOf("member", "group0"), nil, nil)
+
+	g.Expect(err).To(HaveOccurred())
 }

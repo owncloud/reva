@@ -22,6 +22,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -1586,7 +1587,9 @@ func limitAll(n int, lists ...[]func() error) {
 }
 
 // runAll runs the functions at the same time and returns all errors.
-// It does not cancel a function when another one fails.
+// It does not cancel a function when another one fails. It returns a panic
+// in a function as an error, because the gRPC recovery interceptor does not
+// see a panic in these goroutines.
 func runAll(fns ...func() error) error {
 	errs := make([]error, len(fns))
 	var wg sync.WaitGroup
@@ -1594,6 +1597,11 @@ func runAll(fns ...func() error) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+				}
+			}()
 			errs[i] = fn()
 		}()
 	}
