@@ -9,6 +9,7 @@ import (
 
 	. "github.com/onsi/gomega"
 	"github.com/owncloud/reva/v2/pkg/appctx"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/metadata"
 	"github.com/rs/zerolog"
 )
 
@@ -47,19 +48,28 @@ func TestListReceivedSharesReadsTheGroupsInParallel(t *testing.T) {
 	}
 }
 
-// Break: a read in the parallel step panics on a null entry in received.json.
-// The panic is in a goroutine of runAll, out of reach of the gRPC recovery
-// interceptor, so it stops the sharing service.
-// Break 2: runAll returns the panic as an error, but no code logs it. The
+// panicStorage panics in the Download of one path.
+type panicStorage struct {
+	metadata.Storage
+	path string
+}
+
+func (p *panicStorage) Download(ctx context.Context, req metadata.DownloadRequest) (*metadata.DownloadResponse, error) {
+	if req.Path == p.path {
+		panic("bad document")
+	}
+	return p.Storage.Download(ctx, req)
+}
+
+// Break: a read in the parallel step panics. The document store reads in a
+// goroutine of singleflight, out of reach of the recover of runAll and of the
+// gRPC recovery interceptor, so the panic stops the sharing service.
+// Break 2: the panic becomes an error, but no code logs it. The
 // usershareprovider drops the error, so the stack and the user are lost.
 func TestListReceivedSharesReturnsAnErrorWhenAReadPanics(t *testing.T) {
 	g := NewWithT(t)
 	f := newBatchFixture(t)
-	ctx := context.Background()
-	g.Expect(f.storage.MakeDirIfNotExist(ctx, "/users/member")).To(Succeed())
-	g.Expect(f.storage.SimpleUpload(ctx, "/users/member/received.json",
-		[]byte(`{"Spaces":{"storageid$spaceid":null}}`))).To(Succeed())
-	m, err := New(f.storage, nil, 0, nopStream{}, 0)
+	m, err := New(&panicStorage{Storage: f.storage, path: "/users/member/received.json"}, nil, 0, nopStream{}, 0)
 	g.Expect(err).ToNot(HaveOccurred())
 
 	var logs bytes.Buffer
@@ -75,4 +85,22 @@ func TestListReceivedSharesReturnsAnErrorWhenAReadPanics(t *testing.T) {
 		ContainSubstring(`"handler":"ListReceivedShares"`),
 		ContainSubstring(`"stack":"goroutine`),
 	))
+}
+
+// A null space in received.json made the old decoder panic. The decoder of
+// the document store reads it as an empty space.
+func TestListReceivedSharesReadsANullSpaceInReceivedJSON(t *testing.T) {
+	g := NewWithT(t)
+	f := newBatchFixture(t)
+	ctx := context.Background()
+	g.Expect(f.storage.MakeDirIfNotExist(ctx, "/users/member")).To(Succeed())
+	g.Expect(f.storage.SimpleUpload(ctx, "/users/member/received.json",
+		[]byte(`{"Spaces":{"storageid$spaceid":null}}`))).To(Succeed())
+	m, err := New(f.storage, nil, 0, nopStream{}, 0)
+	g.Expect(err).ToNot(HaveOccurred())
+
+	received, err := m.ListReceivedShares(ctxOf("member", "group0"), nil, nil)
+
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(received).To(BeEmpty())
 }

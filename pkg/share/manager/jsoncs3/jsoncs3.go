@@ -991,6 +991,9 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 		user = u
 	}
 	sublog = sublog.With().Str("userid", user.GetId().GetOpaqueId()).Logger()
+	// The caches log with the logger of the context. A read of the document
+	// store logs a recovered panic there, so the log line must name the user.
+	ctx = appctx.WithLogger(ctx, &sublog)
 
 	// The listing has a total time budget. The reads of the group loop and of
 	// the workers log an error and continue. Without the check of the context

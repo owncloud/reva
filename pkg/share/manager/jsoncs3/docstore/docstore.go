@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -200,7 +201,18 @@ func (s *Store[T]) Get(ctx context.Context, p string) (*Entry[T], error) {
 	// The key holds the entry that the read starts from. A read that starts
 	// after a write has a newer entry, so it does not join an older read that
 	// can return an old body.
-	ch := s.flights.DoChan(fmt.Sprintf("%s|%p", p, start), func() (any, error) {
+	ch := s.flights.DoChan(fmt.Sprintf("%s|%p", p, start), func() (v any, err error) {
+		// This function runs in a goroutine of singleflight. A panic here is
+		// out of reach of the recover in the caller and in the gRPC
+		// interceptor, and singleflight panics again, so the process stops.
+		// Return the panic as an error, and log the stack.
+		defer func() {
+			if r := recover(); r != nil {
+				appctx.GetLogger(ctx).Error().Str("path", p).Str("panic", fmt.Sprint(r)).
+					Bytes("stack", debug.Stack()).Msg("recovered a panic in a document read")
+				v, err = nil, fmt.Errorf("docstore: panic in the read of %s: %v", p, r)
+			}
+		}()
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.opts.ReadTimeout)
 		defer cancel()
 		e, err := s.fetch(fctx, p, start)

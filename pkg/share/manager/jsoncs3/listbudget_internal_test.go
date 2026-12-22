@@ -44,9 +44,10 @@ func TestListReceivedSharesReturnsAnErrorWhenTheBudgetIsOver(t *testing.T) {
 	m, err := New(slow, nil, 0, nopStream{}, 0)
 	g.Expect(err).ToNot(HaveOccurred())
 	m.ListTimeout = 300 * time.Millisecond
-	slow.delay.Store(int64(100 * time.Millisecond))
+	// The reads of the groups run in parallel, so each read must take longer
+	// than the budget.
+	slow.delay.Store(int64(time.Second))
 
-	// Ten groups, each read takes 100 ms: about one second in total.
 	groups := []string{"group1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10"}
 	start := time.Now()
 	received, err := m.ListReceivedShares(ctxOf("einstein", groups...), nil, nil)

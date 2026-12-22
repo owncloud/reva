@@ -1,6 +1,7 @@
 package docstore_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sort"
@@ -10,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/owncloud/reva/v2/pkg/appctx"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/share/manager/jsoncs3/docstore"
 	helpers "github.com/owncloud/reva/v2/pkg/share/manager/jsoncs3/testhelpers"
@@ -780,4 +783,26 @@ func TestGetWithADoneContextMakesNoDownload(t *testing.T) {
 
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.EqualValues(t, 0, p.downloads())
+}
+
+// Break: Get reads the document in a goroutine of singleflight. A panic there,
+// for example in Decode, is out of reach of the recover in the caller and in
+// the gRPC interceptor. It stops the process.
+func TestPanicInTheReadOfAGetIsAnErrorWithTheStackInTheLog(t *testing.T) {
+	p := newProbe()
+	require.NoError(t, newStore(p).Update(context.Background(), docPath, add("a")))
+	codec := setCodec
+	codec.Decode = func([]byte) (*set, error) { panic("bad document") }
+	s := docstore.New(p, codec)
+	var logs bytes.Buffer
+	log := zerolog.New(&logs)
+	ctx := appctx.WithLogger(context.Background(), &log)
+
+	_, err := s.Get(ctx, docPath)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bad document")
+	assert.NotContains(t, err.Error(), "goroutine", "the stack belongs in the log, not in the error and the span")
+	assert.Contains(t, logs.String(), `"level":"error"`)
+	assert.Contains(t, logs.String(), `"stack":"goroutine`)
 }
