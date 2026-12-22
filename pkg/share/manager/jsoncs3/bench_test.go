@@ -534,6 +534,125 @@ func benchmarkPods(b *testing.B, n int) {
 	}
 }
 
+// BenchmarkPodsReceived changes the received shares of one user and one group
+// on many pods at the same time. One operation is one share to the user or to
+// the group, alternately. The next pod then accepts the share for the user
+// with a mount point. Every third share is removed again.
+//
+// Each pod shares as its own creator, and each share is in its own space. So
+// only users/rcv-user/received.json and groups/rcv-group/received.json have
+// writers on more than one pod, and all conflicts are on these two files.
+// After the run, a new pod checks the state and the mount point of each
+// share.
+func BenchmarkPodsReceived(b *testing.B) {
+	for _, n := range []int{2, 10} {
+		b.Run(fmt.Sprintf("pods=%d", n), func(b *testing.B) {
+			benchmarkPodsReceived(b, n)
+		})
+	}
+}
+
+func benchmarkPodsReceived(b *testing.B, n int) {
+	const (
+		user  = "rcv-user"
+		group = "rcv-group"
+	)
+	b.ReportAllocs()
+	f := newBenchFixture(b)
+	pods := make([]*jsoncs3.Manager, n)
+	for i := range pods {
+		pods[i] = f.newPod(b)
+	}
+	mask := &fieldmaskpb.FieldMask{Paths: []string{"state", "mount_point"}}
+
+	type result struct {
+		id      *collaboration.ShareId
+		mount   string
+		removed bool
+	}
+	var (
+		mu      sync.Mutex
+		results []result
+	)
+	f.measure(b)
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	for p, m := range pods {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			creator := userCtx(fmt.Sprintf("rcv-owner-%d", p))
+			acceptor := pods[(p+1)%len(pods)]
+			for i := p; i < b.N; i += len(pods) {
+				grant := userGrant(user)
+				if i%2 == 1 {
+					grant = groupGrant(group)
+				}
+				s, err := m.Share(creator, resource(fmt.Sprintf("rcv-space-%d", i), i), grant)
+				if err != nil {
+					b.Errorf("share: %v", err)
+					continue
+				}
+				r := result{id: s.GetId(), mount: fmt.Sprintf("rcv-%d", i)}
+				accepted := &collaboration.ReceivedShare{
+					Share:      s,
+					State:      collaboration.ShareState_SHARE_STATE_ACCEPTED,
+					MountPoint: &provider.Reference{Path: r.mount},
+				}
+				if _, err := acceptor.UpdateReceivedShare(userCtx(user, group), accepted, mask, nil); err != nil {
+					b.Errorf("accept: %v", err)
+					continue
+				}
+				if i%3 == 2 {
+					if err := m.Unshare(creator, shareRef(s)); err != nil {
+						b.Errorf("unshare: %v", err)
+						continue
+					}
+					r.removed = true
+				}
+				mu.Lock()
+				results = append(results, r)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	b.StopTimer()
+	f.counts.report(b, b.N)
+
+	// A new pod reads the result. A share that exists must be in the list of
+	// the user, accepted and with its mount point. A removed share must not
+	// be in the list.
+	f.seed()
+	check := f.newPod(b)
+	rs, err := check.ListReceivedShares(userCtx(user, group), nil, nil)
+	if err != nil {
+		b.Fatalf("list received shares: %v", err)
+	}
+	listed := make(map[string]*collaboration.ReceivedShare, len(rs))
+	for _, r := range rs {
+		listed[r.GetShare().GetId().GetOpaqueId()] = r
+	}
+	lost := 0
+	for _, r := range results {
+		got, ok := listed[r.id.GetOpaqueId()]
+		switch {
+		case r.removed:
+			if ok {
+				lost++
+			}
+		case !ok,
+			got.GetState() != collaboration.ShareState_SHARE_STATE_ACCEPTED,
+			got.GetMountPoint().GetPath() != r.mount:
+			lost++
+		}
+	}
+	b.ReportMetric(float64(lost), "lost")
+	if lost > 0 {
+		b.Errorf("%d of %d shares are not as expected", lost, len(results))
+	}
+}
+
 // BenchmarkGhosts lists the received shares of a user with 20 stale group
 // entries: the group document has the share IDs, but the space document does
 // not have the shares.

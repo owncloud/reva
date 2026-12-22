@@ -35,6 +35,7 @@ implementation cannot look fast.
 | `HotGroup` | 200 members of one group list at the same time on one pod. In each round, 5 writers add and remove 20 shares of the group. The values are for one listing | 1 to 3 |
 | `LargeSpace/list-cold`, `/list-warm`, `/update` | one space with 1,000 shares | 3, 5 |
 | `Pods/pods=2`, `/pods=10` | many pods share and unshare in the same space. A new pod then checks the space document, `created.json` and the received shares. `lost` must be 0 | 1 to 3 |
+| `PodsReceived/pods=2`, `/pods=10` | many pods share to one user and to one group. The next pod accepts each share with a mount point, and every third share is removed. Only the two `received.json` files have writers on more than one pod. A new pod then checks the state and the mount point of each share. `lost` must be 0 | 2, 3 |
 | `Ghosts/in-grace` | a listing with 20 stale group entries, inside the grace period | 4 |
 | `Ghosts/after-grace` | the same after the grace period, then one run of the background cleanup. The listing or the cleanup removes the entries | 4 |
 | `Expired` | a listing with 10 valid and 10 expired shares, then one run of the background cleanup. The listing or the cleanup removes the expired shares and publishes the events | 4 |
@@ -52,7 +53,7 @@ implementation cannot look fast.
 | `events/op` | published events, for example `ShareExpired` |
 | `B/op`, `allocs/op` | memory allocations |
 | `p99-ms/listing` | 99th percentile of one listing (`HotGroup`) |
-| `lost` | shares that the check after `Pods` did not find as expected |
+| `lost` | shares that the check after `Pods` or `PodsReceived` did not find as expected |
 
 A `cold` value includes 3 `other` calls for the start of the pod
 (`MakeDirIfNotExist` of `storages`, `users` and `groups`).
