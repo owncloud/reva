@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/net"
-	"github.com/owncloud/reva/v2/internal/http/services/owncloud/ocdav/prop"
 	"github.com/owncloud/reva/v2/pkg/appctx"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 )
@@ -39,22 +38,22 @@ const maxLegacyRootProbeBodySize = 1024
 // HandleLegacyRootProbe answers the connection check of the ownCloud desktop
 // client without accessing any storage.
 //
-// Every desktop client sends a PROPFIND with "Depth: 0" for the single property
-// DAV:getlastmodified to the root of the legacy webdav endpoint, about once per
-// minute, only to find out whether its access token is still valid. The client
-// only looks at the status code. Computing the properties of the legacy root
-// needs a lookup of all spaces mounted below it, including every received
-// share, which makes this check very expensive.
+// Every desktop client sends a PROPFIND with "Depth: 0" and
+// "Prefer: return=minimal" for the single property DAV:getlastmodified to the
+// root of the legacy webdav endpoint, about once per minute, only to find out
+// whether its access token is still valid. The client only looks at the status
+// code. Computing the properties of the legacy root needs a lookup of all spaces
+// mounted below it, including every received share, which makes this check very
+// expensive.
 //
-// The check is only answered when the request carries an authenticated user,
-// with a 207 Multi-Status that reports the property as not
-// found (RFC 4918, section 9.1). With "Prefer: return=minimal" the not found
-// property is omitted and a 200 OK status is returned instead (RFC 8144,
-// section 2.1).
+// A request of this shape is a status check, so it is answered, for an
+// authenticated user only, with a 207 Multi-Status whose single response has a
+// 200 OK status and no properties. That is the minimal form of a response with
+// only not found properties (RFC 8144, section 2.1).
 //
-// Only exactly this request is answered. Any other request, including other
-// Depth 0 requests for the legacy root like quota lookups, is left to the
-// regular handler. It returns true when the response has been written. When it
+// Only exactly this request is answered. Any other request, including the same
+// request without "Prefer: return=minimal" and other Depth 0 requests for the
+// legacy root like quota lookups, is left to the regular handler. It returns true when the response has been written. When it
 // returns false, the request body is restored so it can be read again.
 func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
 	// the probe reports a successful login, so only answer it for an authenticated user
@@ -65,6 +64,9 @@ func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if r.Header.Get(net.HeaderDepth) != net.DepthZero.String() {
+		return false
+	}
+	if net.ParsePrefer(r.Header.Get(net.HeaderPrefer))[net.HeaderPreferReturn] != "minimal" {
 		return false
 	}
 
@@ -92,19 +94,9 @@ func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
-	prefer := net.ParsePrefer(r.Header.Get(net.HeaderPrefer))
-	returnMinimal := prefer[net.HeaderPreferReturn] == "minimal"
-
 	response := &ResponseXML{
-		Href: net.EncodePath(strings.TrimSuffix(baseURI, "/") + "/"),
-	}
-	if returnMinimal {
-		response.Status = "HTTP/1.1 200 OK"
-	} else {
-		response.Propstat = []PropstatXML{{
-			Status: "HTTP/1.1 404 Not Found",
-			Prop:   []prop.PropertyXML{prop.NotFoundNS(pf.Prop[0].Space, pf.Prop[0].Local)},
-		}}
+		Href:   net.EncodePath(strings.TrimSuffix(baseURI, "/") + "/"),
+		Status: "HTTP/1.1 200 OK",
 	}
 
 	msr := NewMultiStatusResponseXML()
@@ -121,9 +113,7 @@ func HandleLegacyRootProbe(w http.ResponseWriter, r *http.Request) bool {
 	// keep Vary values set by earlier middleware, like Origin from the cors middleware
 	w.Header().Add(net.HeaderVary, net.HeaderPrefer)
 	w.Header().Set(net.HeaderVary, strings.Join(w.Header().Values(net.HeaderVary), ", "))
-	if returnMinimal {
-		w.Header().Set(net.HeaderPreferenceApplied, "return=minimal")
-	}
+	w.Header().Set(net.HeaderPreferenceApplied, "return=minimal")
 	w.WriteHeader(http.StatusMultiStatus)
 	if _, err := w.Write(body); err != nil {
 		appctx.GetLogger(ctx).Err(err).Msg("error writing response")

@@ -41,6 +41,7 @@ const desktopClientProbe = `<?xml version="1.0" encoding="utf-8"?><d:propfind xm
 
 var _ = Describe("HandleLegacyRootProbe", func() {
 	var (
+		// newRequest builds a request like the desktop client sends it, change it to test other requests
 		newRequest = func(baseURI, path, depth, body string) *http.Request {
 			req := httptest.NewRequest("PROPFIND", "/", strings.NewReader(body))
 			// ocdav shifts the endpoint prefix off the path, so the root can arrive as "" or "/"
@@ -48,6 +49,7 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 			if depth != "" {
 				req.Header.Set(net.HeaderDepth, depth)
 			}
+			req.Header.Set(net.HeaderPrefer, "return=minimal")
 			ctx := ctxpkg.ContextSetUser(context.Background(), &userpb.User{Id: &userpb.UserId{OpaqueId: "username"}, Username: "username"})
 			return req.WithContext(context.WithValue(ctx, net.CtxKeyBaseURI, baseURI))
 		}
@@ -62,7 +64,6 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 		func(baseURI, path, wantHref string) {
 			rr := httptest.NewRecorder()
 			req := newRequest(baseURI, path, "0", desktopClientProbe)
-			req.Header.Set(net.HeaderPrefer, "return=minimal")
 
 			Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeTrue())
 			Expect(rr.Code).To(Equal(http.StatusMultiStatus))
@@ -85,6 +86,7 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest("PROPFIND", "/", strings.NewReader(desktopClientProbe))
 		req.Header.Set(net.HeaderDepth, "0")
+		req.Header.Set(net.HeaderPrefer, "return=minimal")
 		req = req.WithContext(context.WithValue(context.Background(), net.CtxKeyBaseURI, "/remote.php/webdav"))
 
 		Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeFalse())
@@ -103,30 +105,15 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 		Expect(rr.Header().Values(net.HeaderVary)).To(Equal([]string{"Origin, Prefer"}))
 	})
 
-	It("reports getlastmodified as not found without Prefer: return=minimal", func() {
-		rr := httptest.NewRecorder()
-		req := newRequest("/remote.php/webdav", "/", "0", desktopClientProbe)
-
-		Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeTrue())
-		Expect(rr.Code).To(Equal(http.StatusMultiStatus))
-		Expect(rr.Header().Get(net.HeaderPreferenceApplied)).To(BeEmpty())
-
-		// RFC 4918 9.1: one response for the request URL, the property in a 404 propstat
-		res := parse(rr)
-		Expect(res.Responses).To(HaveLen(1))
-		Expect(res.Responses[0].Href).To(Equal("/remote.php/webdav/"))
-		Expect(res.Responses[0].Status).To(BeEmpty())
-		Expect(res.Responses[0].Propstat).To(HaveLen(1))
-		Expect(res.Responses[0].Propstat[0].Status).To(Equal("HTTP/1.1 404 Not Found"))
-		// like in the other tests, the unmarshal helper captures the whole d:prop element
-		Expect(res.Responses[0].Propstat[0].Prop).To(HaveLen(1))
-		Expect(string(res.Responses[0].Propstat[0].Prop[0].InnerXML)).To(Equal(`<getlastmodified xmlns="DAV:"></getlastmodified>`))
-	})
-
 	DescribeTable("leaves every other request to the regular handler",
-		func(path, depth, body string) {
+		func(path, depth, prefer, body string) {
 			rr := httptest.NewRecorder()
 			req := newRequest("/remote.php/webdav", path, depth, body)
+			if prefer == "" {
+				req.Header.Del(net.HeaderPrefer)
+			} else {
+				req.Header.Set(net.HeaderPrefer, prefer)
+			}
 
 			Expect(propfind.HandleLegacyRootProbe(rr, req)).To(BeFalse())
 			Expect(rr.Body.Len()).To(BeZero(), "nothing must be written")
@@ -136,17 +123,19 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(string(restored)).To(Equal(body))
 		},
-		Entry("Depth 1", "/", "1", desktopClientProbe),
-		Entry("Depth infinity", "/", "infinity", desktopClientProbe),
-		Entry("missing Depth header", "/", "", desktopClientProbe),
-		Entry("a sub path", "/Documents/", "0", desktopClientProbe),
-		Entry("an empty body (allprop)", "/", "0", ""),
-		Entry("allprop", "/", "0", `<d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>`),
-		Entry("propname", "/", "0", `<d:propfind xmlns:d="DAV:"><d:propname/></d:propfind>`),
-		Entry("a quota request", "/", "0", `<d:propfind xmlns:d="DAV:"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>`),
-		Entry("getlastmodified and more", "/", "0", `<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getetag/></d:prop></d:propfind>`),
-		Entry("getlastmodified in another namespace", "/", "0", `<d:propfind xmlns:d="DAV:" xmlns:x="urn:x"><d:prop><x:getlastmodified/></d:prop></d:propfind>`),
-		Entry("invalid xml", "/", "0", `<d:propfind xmlns:d="DAV:"><d:prop>`),
-		Entry("a body that is too big", "/", "0", strings.Replace(desktopClientProbe, "<d:prop>", "<d:prop>"+strings.Repeat(" ", 2048), 1)),
+		Entry("no Prefer header", "/", "0", "", desktopClientProbe),
+		Entry("Prefer: return=representation", "/", "0", "return=representation", desktopClientProbe),
+		Entry("Depth 1", "/", "1", "return=minimal", desktopClientProbe),
+		Entry("Depth infinity", "/", "infinity", "return=minimal", desktopClientProbe),
+		Entry("missing Depth header", "/", "", "return=minimal", desktopClientProbe),
+		Entry("a sub path", "/Documents/", "0", "return=minimal", desktopClientProbe),
+		Entry("an empty body (allprop)", "/", "0", "return=minimal", ""),
+		Entry("allprop", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>`),
+		Entry("propname", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:"><d:propname/></d:propfind>`),
+		Entry("a quota request", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>`),
+		Entry("getlastmodified and more", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getetag/></d:prop></d:propfind>`),
+		Entry("getlastmodified in another namespace", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:" xmlns:x="urn:x"><d:prop><x:getlastmodified/></d:prop></d:propfind>`),
+		Entry("invalid xml", "/", "0", "return=minimal", `<d:propfind xmlns:d="DAV:"><d:prop>`),
+		Entry("a body that is too big", "/", "0", "return=minimal", strings.Replace(desktopClientProbe, "<d:prop>", "<d:prop>"+strings.Repeat(" ", 2048), 1)),
 	)
 })

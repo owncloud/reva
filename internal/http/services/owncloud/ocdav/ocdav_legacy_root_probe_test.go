@@ -101,6 +101,17 @@ var _ = Describe("legacy root probe", func() {
 		Entry("at /webdav/", "/webdav/"),
 	)
 
+	It("is passed on to the regular handler without Prefer: return=minimal", func() {
+		req := httptest.NewRequest("PROPFIND", "/remote.php/webdav/", strings.NewReader(probe)).WithContext(ctx)
+		req.Header.Set(net.HeaderDepth, "0")
+		rr := httptest.NewRecorder()
+		newHandler(false).Handler().ServeHTTP(rr, req)
+
+		// no spaces are mocked, so the regular handler answers with not found
+		Expect(rr).To(HaveHTTPStatus(http.StatusNotFound))
+		client.AssertCalled(GinkgoT(), "ListStorageSpaces", mock.Anything, mock.Anything)
+	})
+
 	It("is passed on to the regular handler without an authenticated user", func() {
 		ctx = context.Background()
 		rr := serve(newHandler(false), "/remote.php/webdav/")
