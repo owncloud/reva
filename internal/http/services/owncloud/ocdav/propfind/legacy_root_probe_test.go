@@ -70,7 +70,7 @@ var _ = Describe("HandleLegacyRootProbe", func() {
 			Expect(rr.Header().Get(net.HeaderContentType)).To(Equal("application/xml; charset=utf-8"))
 			Expect(rr.Header().Get(net.HeaderPreferenceApplied)).To(Equal("return=minimal"))
 
-			// RFC 8144 2.1: no 404 propstat, a 200 OK status for the response instead
+			// a 200 OK status for the response and no properties
 			res := parse(rr)
 			Expect(res.Responses).To(HaveLen(1))
 			Expect(res.Responses[0].Href).To(Equal(wantHref))

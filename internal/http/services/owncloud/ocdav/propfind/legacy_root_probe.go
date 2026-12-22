@@ -48,8 +48,9 @@ const maxLegacyRootProbeBodySize = 1024
 //
 // A request of this shape is a status check, so it is answered, for an
 // authenticated user only, with a 207 Multi-Status whose single response has a
-// 200 OK status and no properties. That is the minimal form of a response with
-// only not found properties (RFC 8144, section 2.1).
+// 200 OK status and no properties. The root does have a last modified time, so
+// this deliberately leaves out a property that exists; clients that need it
+// can send the request without "Prefer: return=minimal".
 //
 // Only exactly this request is answered. Any other request, including the same
 // request without "Prefer: return=minimal" and other Depth 0 requests for the
