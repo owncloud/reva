@@ -159,10 +159,13 @@ func newMarkRaceEnv(t *testing.T, backend string) *markRaceEnv {
 // upload runs one complete upload the way the upload coordinator does.
 func (e *markRaceEnv) upload(nodeExisted bool) error {
 	sessionID := uuid.NewString()
-	if err := e.prepare(sessionID, nodeExisted); err != nil {
+	return e.uploadContent(sessionID, nodeExisted, []byte(sessionID))
+}
+
+func (e *markRaceEnv) uploadContent(sessionID string, nodeExisted bool, content []byte) error {
+	if err := e.prepareSize(sessionID, nodeExisted, int64(len(content))); err != nil {
 		return err
 	}
-	content := []byte(sessionID)
 	return e.env.Fs.CommitUpload(e.env.Ctx, e.ref, sessionID, storage.UploadSource{
 		Body:   io.NopCloser(bytes.NewReader(content)),
 		Length: int64(len(content)),
@@ -170,9 +173,13 @@ func (e *markRaceEnv) upload(nodeExisted bool) error {
 }
 
 func (e *markRaceEnv) prepare(sessionID string, nodeExisted bool) error {
+	return e.prepareSize(sessionID, nodeExisted, int64(len(sessionID)))
+}
+
+func (e *markRaceEnv) prepareSize(sessionID string, nodeExisted bool, size int64) error {
 	_, err := e.env.Fs.PrepareUpload(e.env.Ctx, e.ref, sessionID, storage.UploadInfo{
 		NodeExisted: nodeExisted,
-		Size:        int64(len(sessionID)),
+		Size:        size,
 	})
 	return err
 }
@@ -563,5 +570,47 @@ func TestStatDropsStaleProcessingCacheEntry(t *testing.T) {
 				t.Errorf("the cache still serves the stale processing mark %q", v)
 			}
 		})
+	}
+}
+
+// TestStatAfterStaleCacheEntryReportsStoredSize: the stale processing view in the
+// cache is of an earlier, smaller upload. A stat must report the size that is stored,
+// matching the etag and checksum it reports.
+func TestStatAfterStaleCacheEntryReportsStoredSize(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			stale := e.attrs(t)
+			stale[prefixes.StatusPrefix] = []byte(node.ProcessingStatus + string(stale[prefixes.BlobIDAttr]))
+			if err := e.uploadContent(uuid.NewString(), true, bytes.Repeat([]byte("x"), 100)); err != nil {
+				t.Fatal(err)
+			}
+			e.pushStale(t, stale)
+
+			ri, err := e.env.Fs.GetMD(e.env.Ctx, e.ref, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ri.GetSize() != 100 {
+				t.Errorf("stat size = %d, want the stored size 100", ri.GetSize())
+			}
+		})
+	}
+}
+
+// TestDownloadWithMissingMetadataFileStaysRefused: while the metadata file of a node
+// is missing, e.g. during a purge or a move, nothing is stored to confirm or refute
+// the processing mark in the cache. The download must not succeed with an empty body.
+func TestDownloadWithMissingMetadataFileStaysRefused(t *testing.T) {
+	e := newMarkRaceEnv(t, "messagepack")
+	stale := e.attrs(t)
+	stale[prefixes.StatusPrefix] = []byte(node.ProcessingStatus + string(stale[prefixes.BlobIDAttr]))
+	e.pushStale(t, stale)
+	if err := os.Remove(e.env.Lookup.MetadataBackend().MetadataPath(e.path)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.download(); err == nil {
+		t.Errorf("download succeeded although the metadata file is missing")
 	}
 }

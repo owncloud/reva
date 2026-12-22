@@ -669,6 +669,10 @@ func (n *Node) IsDir(ctx context.Context) bool {
 func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissions, mdKeys, fieldMask []string, returnBasename bool) (ri *provider.ResourceInfo, err error) {
 	sublog := appctx.GetLogger(ctx).With().Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Logger()
 
+	// First: if the cached attributes turn out to be stale, IsProcessing goes on with
+	// the stored ones, and every field below has to come from the same state.
+	processing := n.IsProcessing(ctx)
+
 	var fn string
 	nodeType := n.Type(ctx)
 
@@ -707,7 +711,7 @@ func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissi
 		Name: n.Name,
 	}
 
-	if n.IsProcessing(ctx) {
+	if processing {
 		ri.Opaque = utils.AppendPlainToOpaque(ri.Opaque, "status", "processing")
 	}
 
@@ -1271,6 +1275,11 @@ func (n *Node) IsProcessing(ctx context.Context) bool {
 	backend := n.lu.MetadataBackend()
 	attrs, err := backend.All(metadata.ContextWithStoredRead(ctx, n.InternalPath()), n.InternalPath())
 	if err != nil {
+		return true
+	}
+	if _, ok := attrs[prefixes.IDAttr]; !ok {
+		// nothing is stored right now, e.g. during a purge or a move: nothing refutes
+		// the mark
 		return true
 	}
 	if strings.HasPrefix(string(attrs[prefixes.StatusPrefix]), ProcessingStatus) {
