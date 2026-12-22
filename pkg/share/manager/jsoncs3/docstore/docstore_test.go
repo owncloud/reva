@@ -327,6 +327,33 @@ func TestTwoPodsLoseNoChange(t *testing.T) {
 	assert.Len(t, p.stored(t).Items, len(pods)*writers*each, "a change got lost")
 }
 
+func TestWriteDuringTheBackoffAfterAConflictDoesNotCauseASecondConflict(t *testing.T) {
+	p := newProbe()
+	podA, podB := newStore(p), newStore(p)
+	require.NoError(t, podA.Update(context.Background(), docPath, add("a")))
+	// B writes, so the cached base of A is old and the first upload of A
+	// conflicts.
+	require.NoError(t, podB.Update(context.Background(), docPath, add("b")))
+
+	// B writes again while A waits for the backoff after the conflict.
+	var once sync.Once
+	defer docstore.SetWait(func(ctx context.Context, _ time.Duration) error {
+		var err error
+		once.Do(func() { err = podB.Update(ctx, docPath, add("c")) })
+		return err
+	})()
+
+	var calls int
+	err := podA.Update(context.Background(), docPath, func(d *set) (bool, error) {
+		calls++
+		return add("d")(d)
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, calls, "A must download after the backoff, so the write of B during the backoff does not make the second upload conflict")
+	assert.Equal(t, []string{"a", "b", "c", "d"}, keys(p.stored(t)))
+}
+
 func TestUpdateWithNoChangeOnAStaleBaseFindsTheEntry(t *testing.T) {
 	p := newProbe()
 	podA, podB := newStore(p), newStore(p)

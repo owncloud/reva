@@ -285,7 +285,10 @@ func (s *Store[T]) download(ctx context.Context, req metadata.DownloadRequest) (
 	return nil, err
 }
 
-func wait(ctx context.Context, d time.Duration) error {
+// wait sleeps for d or until ctx is done. Tests can replace it.
+var wait = sleep
+
+func sleep(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -319,7 +322,8 @@ func (s *Store[T]) lock(ctx context.Context, p string) (func(), error) {
 // the results of the last call of fn are valid.
 //
 // With a change, Update uploads the copy with the etag of its base. A conflict
-// makes Update download the document again and run fn again. A transient error
+// makes Update wait for the backoff, download the document again and run fn
+// again. A transient error
 // of the upload repeats the upload. If the first upload succeeded and only the
 // answer got lost, the repeat gets a conflict, and the new download finds the
 // change.
@@ -390,11 +394,6 @@ func (s *Store[T]) Update(ctx context.Context, p string, fn func(doc *T) (change
 			return uerr
 		case cas.IsConflict(uerr):
 			span.AddEvent("conflict")
-			if base, err = s.fetch(ctx, p, base); err != nil {
-				return err
-			}
-			fresh = true
-			start = s.adopt(p, start, base)
 		case cas.IsTransientGRPCStatus(uerr):
 			span.AddEvent("transient error, retry")
 		default:
@@ -402,6 +401,17 @@ func (s *Store[T]) Update(ctx context.Context, p string, fn func(doc *T) (change
 		}
 		if werr := wait(ctx, bo.NextBackOff()); werr != nil {
 			return werr
+		}
+		// Download after the backoff, not before it. Then the upload follows
+		// the download at once. Other pods write during the backoff, so a
+		// download before the backoff is old when the upload starts, and
+		// the conflicts repeat.
+		if cas.IsConflict(uerr) {
+			if base, err = s.fetch(ctx, p, base); err != nil {
+				return err
+			}
+			fresh = true
+			start = s.adopt(p, start, base)
 		}
 	}
 	return fmt.Errorf("docstore: giving up after %d tries: %s", maxWriteAttempts, p)
