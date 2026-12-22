@@ -48,6 +48,12 @@ func IsSyncTransient(err error) bool {
 
 // IsTransientGRPCStatus catches raw gRPC transport errors that metadata.CS3 never wraps in errtypes.
 func IsTransientGRPCStatus(err error) bool {
+	// For an error that is not a gRPC error, status.FromError builds a new
+	// status from the text of the error. Each download with a 304 comes here,
+	// so leave early.
+	if !hasGRPCStatus(err) {
+		return false
+	}
 	st, ok := status.FromError(err)
 	if !ok {
 		return false
@@ -58,4 +64,28 @@ func IsTransientGRPCStatus(err error) bool {
 	default:
 		return false
 	}
+}
+
+// hasGRPCStatus reports whether err or an error that it wraps has a gRPC
+// status. It finds the same errors as errors.As, but it does not allocate.
+func hasGRPCStatus(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+			return true
+		}
+		switch x := err.(type) {
+		case interface{ Unwrap() error }:
+			err = x.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range x.Unwrap() {
+				if hasGRPCStatus(e) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }

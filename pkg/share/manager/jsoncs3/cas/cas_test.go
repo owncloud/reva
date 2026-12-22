@@ -2,6 +2,7 @@ package cas
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/owncloud/reva/v2/pkg/errtypes"
@@ -65,12 +66,31 @@ func TestIsTransientGRPCStatus(t *testing.T) {
 		"resource exhausted": {status.Error(grpccodes.ResourceExhausted, "busy"), true},
 		"not a grpc status":  {errors.New("boom"), false},
 		"other grpc code":    {status.Error(grpccodes.NotFound, "nope"), false},
+		"wrapped grpc error": {fmt.Errorf("download: %w", status.Error(grpccodes.Unavailable, "down")), true},
+		"nil error":          {nil, false},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			if got := IsTransientGRPCStatus(tc.err); got != tc.want {
 				t.Errorf("IsTransientGRPCStatus(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// Each download that gets a 304 checks its NotModified error. The check of an
+// error that is not a gRPC error must not build a gRPC status from the text
+// of the error.
+func TestIsSyncTransientOfAnErrorThatIsNotAGRPCErrorDoesNotAllocate(t *testing.T) {
+	for name, err := range map[string]error{
+		"not modified": errtypes.NotModified("etag matches"),
+		"not found":    errtypes.NotFound("nope"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() { _ = IsSyncTransient(err) })
+			if allocs != 0 {
+				t.Errorf("IsSyncTransient(%v) makes %v allocations, want 0", err, allocs)
 			}
 		})
 	}
