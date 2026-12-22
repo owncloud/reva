@@ -27,15 +27,33 @@ func TestTwoPodsLoseNoShare(t *testing.T) {
 	ctx := context.Background()
 	const writers, each = 4, 15
 
-	var wg sync.WaitGroup
+	// Each writer adds its shares. After each third share, it removes the
+	// share that it added before. So the removals run at the same time as the
+	// additions of the other writers.
+	var (
+		mu       sync.Mutex
+		expected = map[string]struct{}{}
+		wg       sync.WaitGroup
+	)
 	for pod := range pods {
 		for w := 0; w < writers; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				id := func(i int) string {
+					return shareid.Encode("storage", "space", strconv.Itoa(pod)+"-"+strconv.Itoa(w)+"-"+strconv.Itoa(i))
+				}
 				for i := 0; i < each; i++ {
-					id := shareid.Encode("storage", "space", strconv.Itoa(pod)+"-"+strconv.Itoa(w)+"-"+strconv.Itoa(i))
-					assert.NoError(t, pods[pod].Add(ctx, "students", id))
+					assert.NoError(t, pods[pod].Add(ctx, "students", id(i)))
+					mu.Lock()
+					expected[id(i)] = struct{}{}
+					mu.Unlock()
+					if i%3 == 2 {
+						assert.NoError(t, pods[pod].Remove(ctx, "students", id(i-1)))
+						mu.Lock()
+						delete(expected, id(i-1))
+						mu.Unlock()
+					}
 				}
 			}()
 		}
@@ -45,7 +63,7 @@ func TestTwoPodsLoseNoShare(t *testing.T) {
 	fresh := sharecache.New(storage, "groups", "received.json", time.Second)
 	list, err := fresh.List(ctx, "students")
 	require.NoError(t, err)
-	assert.Len(t, list["storage:space"].IDs, len(pods)*writers*each)
+	assert.Equal(t, expected, list["storage:space"].IDs)
 }
 
 // A listing of a group that has no file writes the empty file one time. The
