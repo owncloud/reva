@@ -363,6 +363,7 @@ func (m *Manager) Share(ctx context.Context, md *provider.ResourceInfo, g *colla
 	}
 
 	user := ctxpkg.ContextMustGetUser(ctx)
+	sublog := appctx.GetLogger(ctx).With().Str("userid", user.GetId().GetOpaqueId()).Str("driver", "jsoncs3").Str("handler", "Share").Logger()
 	ts := utils.TSNow()
 
 	// do not allow share to myself or the owner if share is for a user
@@ -440,7 +441,7 @@ func (m *Manager) Share(ctx context.Context, md *provider.ResourceInfo, g *colla
 		}
 		// The two removals do not depend on each other. Run them at the same
 		// time, so that a failed Share does not wait for the sum of their timeouts.
-		_ = runAll(
+		_ = runAll(&sublog,
 			func() error {
 				undo("share in the provider cache", func(ctx context.Context) error {
 					return m.Cache.Remove(ctx, md.Id.StorageId, md.Id.SpaceId, shareID)
@@ -456,7 +457,7 @@ func (m *Manager) Share(ctx context.Context, md *provider.ResourceInfo, g *colla
 		)
 	}
 
-	err = runAll(
+	err = runAll(&sublog,
 		func() error { return m.Cache.Add(ctx, md.Id.StorageId, md.Id.SpaceId, shareID, s) },
 		func() error { return m.CreatedCache.Add(ctx, s.GetCreator().GetOpaqueId(), shareID) },
 	)
@@ -923,6 +924,7 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 		}
 		user = u
 	}
+	sublog = sublog.With().Str("userid", user.GetId().GetOpaqueId()).Logger()
 
 	ssids := map[string]*receivedsharecache.Space{}
 	// groupsOfShare holds the groups that give each share ID, for the cleanup of
@@ -954,7 +956,9 @@ func (m *Manager) ListReceivedShares(ctx context.Context, filters []*collaborati
 	if m.MaxConcurrency > 0 {
 		limitAll(m.MaxConcurrency, reads)
 	}
-	if err := runAll(reads...); err != nil {
+	if err := runAll(&sublog, reads...); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
 
@@ -1364,6 +1368,10 @@ func (m *Manager) removeShares(ctx context.Context, shares []*collaboration.Shar
 	}
 	ctx, span := appctx.GetTracerProvider(ctx).Tracer(tracerName).Start(ctx, "removeShares")
 	defer span.End()
+	sublog := appctx.GetLogger(ctx).With().Str("driver", "jsoncs3").Str("handler", "removeShares").Logger()
+	if user, ok := ctxpkg.ContextGetUser(ctx); ok {
+		sublog = sublog.With().Str("userid", user.GetId().GetOpaqueId()).Logger()
+	}
 
 	type userSpace struct{ userID, ssid string }
 	type space struct{ storageID, spaceID string }
@@ -1433,20 +1441,20 @@ func (m *Manager) removeShares(ctx context.Context, shares []*collaboration.Shar
 	var err error
 	if purgingSpace {
 		// The caller purges the space entries. The order of the other writes does not matter.
-		err = runAll(append(granteeFns, createdFns...)...)
+		err = runAll(&sublog, append(granteeFns, createdFns...)...)
 	} else {
 		// Remove the entries for the grantees first, then the shares. Continue also
 		// after an error: the gateway removes the storage grant in any case.
 		// The next listing of a grantee removes a stale grantee entry.
-		granteeErr := runAll(granteeFns...)
+		granteeErr := runAll(&sublog, granteeFns...)
 		createdErr := make(chan error, 1)
-		go func() { createdErr <- runAll(createdFns...) }()
+		go func() { createdErr <- runAll(&sublog, createdFns...) }()
 		// Only the removal of the shares decides the result. When the shares are
 		// gone, a retry gets NotFound, so an error makes the caller see a failed
 		// removal that it cannot repeat. A listing skips a stale created entry.
-		err = runAll(spaceFns...)
+		err = runAll(&sublog, spaceFns...)
 		if leftover := stderrors.Join(granteeErr, <-createdErr); leftover != nil {
-			appctx.GetLogger(ctx).Warn().Err(leftover).Msg("removed the shares, but could not remove all entries. the next listing skips or removes them")
+			sublog.Warn().Err(leftover).Msg("removed the shares, but could not remove all entries. the next listing skips or removes them")
 		}
 	}
 	if err != nil {
@@ -1589,8 +1597,9 @@ func limitAll(n int, lists ...[]func() error) {
 // runAll runs the functions at the same time and returns all errors.
 // It does not cancel a function when another one fails. It returns a panic
 // in a function as an error, because the gRPC recovery interceptor does not
-// see a panic in these goroutines.
-func runAll(fns ...func() error) error {
+// see a panic in these goroutines. The callers can drop the error, so runAll
+// logs the panic and its stack with log.
+func runAll(log *zerolog.Logger, fns ...func() error) error {
 	errs := make([]error, len(fns))
 	var wg sync.WaitGroup
 	for i, fn := range fns {
@@ -1599,7 +1608,8 @@ func runAll(fns ...func() error) error {
 			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
-					errs[i] = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+					log.Error().Str("panic", fmt.Sprint(r)).Bytes("stack", debug.Stack()).Msg("recovered a panic in a parallel storage call")
+					errs[i] = fmt.Errorf("panic: %v", r)
 				}
 			}()
 			errs[i] = fn()

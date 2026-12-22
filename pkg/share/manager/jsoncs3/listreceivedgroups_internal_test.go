@@ -1,12 +1,15 @@
 package jsoncs3
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync/atomic"
 	"testing"
 
 	. "github.com/onsi/gomega"
+	"github.com/owncloud/reva/v2/pkg/appctx"
+	"github.com/rs/zerolog"
 )
 
 // Break: ListReceivedShares reads the share list of each group one after the
@@ -47,6 +50,8 @@ func TestListReceivedSharesReadsTheGroupsInParallel(t *testing.T) {
 // Break: a read in the parallel step panics on a null entry in received.json.
 // The panic is in a goroutine of runAll, out of reach of the gRPC recovery
 // interceptor, so it stops the sharing service.
+// Break 2: runAll returns the panic as an error, but no code logs it. The
+// usershareprovider drops the error, so the stack and the user are lost.
 func TestListReceivedSharesReturnsAnErrorWhenAReadPanics(t *testing.T) {
 	g := NewWithT(t)
 	f := newBatchFixture(t)
@@ -57,7 +62,17 @@ func TestListReceivedSharesReturnsAnErrorWhenAReadPanics(t *testing.T) {
 	m, err := New(f.storage, nil, 0, nopStream{}, 0)
 	g.Expect(err).ToNot(HaveOccurred())
 
-	_, err = m.ListReceivedShares(ctxOf("member", "group0"), nil, nil)
+	var logs bytes.Buffer
+	log := zerolog.New(&logs)
+
+	_, err = m.ListReceivedShares(appctx.WithLogger(ctxOf("member", "group0"), &log), nil, nil)
 
 	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).ToNot(ContainSubstring("goroutine"), "the stack belongs in the log, not in the error and the span")
+	g.Expect(logs.String()).To(SatisfyAll(
+		ContainSubstring(`"level":"error"`),
+		ContainSubstring(`"userid":"member"`),
+		ContainSubstring(`"handler":"ListReceivedShares"`),
+		ContainSubstring(`"stack":"goroutine`),
+	))
 }
