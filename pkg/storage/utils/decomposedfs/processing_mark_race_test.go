@@ -522,3 +522,46 @@ func TestDownloadOfUploadInProgressStaysRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestDownloadAfterStaleCacheEntryOfReplacedBlob: the stale processing view names a
+// blob a later upload has replaced and that is gone. The download must read the blob
+// that is stored now.
+func TestDownloadAfterStaleCacheEntryOfReplacedBlob(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			stale := e.attrs(t)
+			oldBlob := string(stale[prefixes.BlobIDAttr])
+			if err := e.upload(true); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.blobs.Delete(&node.Node{SpaceID: e.env.SpaceRootRes.SpaceId, BlobID: oldBlob}); err != nil {
+				t.Fatal(err)
+			}
+			stale[prefixes.StatusPrefix] = []byte(node.ProcessingStatus + oldBlob)
+			e.pushStale(t, stale)
+
+			if err := e.download(); err != nil {
+				t.Errorf("download read the replaced blob from the stale cache entry: %v", err)
+			}
+		})
+	}
+}
+
+// TestStatDropsStaleProcessingCacheEntry: once a stat found the processing view in the
+// cache to be stale, the cache serves the stored state again.
+func TestStatDropsStaleProcessingCacheEntry(t *testing.T) {
+	for _, backend := range markRaceBackends {
+		t.Run(backend, func(t *testing.T) {
+			e := newMarkRaceEnv(t, backend)
+			stale := e.attrs(t)
+			stale[prefixes.StatusPrefix] = []byte(node.ProcessingStatus + string(stale[prefixes.BlobIDAttr]))
+			e.pushStale(t, stale)
+
+			_ = e.statProcessing(t)
+			if v, _ := e.env.Lookup.MetadataBackend().Get(e.env.Ctx, e.path, prefixes.StatusPrefix); len(v) > 0 {
+				t.Errorf("the cache still serves the stale processing mark %q", v)
+			}
+		})
+	}
+}

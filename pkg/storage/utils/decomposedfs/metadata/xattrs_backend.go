@@ -324,3 +324,8 @@ func (b XattrsBackend) cacheKey(path string) string {
 	// confusion
 	return strings.TrimPrefix(path, b.rootPath+"/")
 }
+
+// InvalidateCache drops the cached attributes of path, see CacheInvalidator.
+func (b XattrsBackend) InvalidateCache(path string) error {
+	return b.metaCache.RemoveMetadata(b.cacheKey(path))
+}

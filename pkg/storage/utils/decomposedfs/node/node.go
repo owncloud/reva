@@ -1268,12 +1268,26 @@ func (n *Node) IsProcessing(ctx context.Context) bool {
 	// The cached attributes can be older than the stored ones: a reader that missed
 	// the cache may have put the state from before a commit cleared the mark into
 	// it. Confirm the mark with what is stored, without caching what is read.
-	attrs, err := n.lu.MetadataBackend().All(metadata.ContextWithStoredRead(ctx, n.InternalPath()), n.InternalPath())
+	backend := n.lu.MetadataBackend()
+	attrs, err := backend.All(metadata.ContextWithStoredRead(ctx, n.InternalPath()), n.InternalPath())
 	if err != nil {
 		return true
 	}
+	if strings.HasPrefix(string(attrs[prefixes.StatusPrefix]), ProcessingStatus) {
+		return true
+	}
+	// The cache is stale: go on with what is stored, also for the blob to read, and
+	// drop the entry so the next read gets the stored state too.
 	n.xattrsCache = attrs
-	return strings.HasPrefix(string(attrs[prefixes.StatusPrefix]), ProcessingStatus)
+	if blobID, blobsize, err := n.lu.ReadBlobIDAndSizeAttr(ctx, n.InternalPath(), attrs); err == nil {
+		n.BlobID, n.Blobsize = blobID, blobsize
+	}
+	if c, ok := backend.(metadata.CacheInvalidator); ok {
+		if err := c.InvalidateCache(n.InternalPath()); err != nil {
+			appctx.GetLogger(ctx).Debug().Err(err).Str("nodeid", n.ID).Msg("could not drop a stale cache entry")
+		}
+	}
+	return false
 }
 
 // OwnProcessingMark returns status if it is the mark of the upload that wrote

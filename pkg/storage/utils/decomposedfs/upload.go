@@ -251,7 +251,9 @@ func (fs *Decomposedfs) PrepareUpload(ctx context.Context, ref *provider.Referen
 		}
 		unlock = func() error { return f.Close() }
 	}
-	// decide on the stored attributes, not on what a reader may have cached meanwhile
+	// decide on the stored attributes, not on what a reader may have cached
+	// meanwhile, nor on what the node read before the lock was taken
+	n.ResetXattrsCache()
 	ctx = metadata.ContextWithLockedNode(ctx, n.InternalPath())
 	targetPath := n.InternalPath()
 	defer func() {

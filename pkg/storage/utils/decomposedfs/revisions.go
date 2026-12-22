@@ -260,6 +260,8 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 		_ = f.Close()
 		_ = os.Remove(fs.lu.MetadataBackend().LockfilePath(n.InternalPath()))
 	}()
+	// CheckLock and IsProcessing above read the attributes before the lock was taken
+	n.ResetXattrsCache()
 	ctx = metadata.ContextWithLockedNode(ctx, n.InternalPath())
 
 	// move current version to new revision

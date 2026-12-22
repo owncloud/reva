@@ -339,3 +339,8 @@ func (b MessagePackBackend) cacheKey(path string) string {
 	// confusion
 	return strings.TrimPrefix(path, b.rootPath+"/")
 }
+
+// InvalidateCache drops the cached attributes of path, see CacheInvalidator.
+func (b MessagePackBackend) InvalidateCache(path string) error {
+	return b.metaCache.RemoveMetadata(b.cacheKey(path))
+}

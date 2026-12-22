@@ -14,13 +14,15 @@ those of its revisions, from disk instead of the cache.
 
 A node that the cache shows as processing is checked against the stored mark, so
 a mark that is gone from disk no longer makes a stat, a WebDAV GET, a move or a
-delete refuse the node.
+delete refuse the node, and the stale cache entry is dropped.
 
-A download of a node that is still marked as processing on disk clears the mark
-if the blob of the upload it names is written. It keeps the mark, and refuses the
-download, if the blob is not written or cannot be read right now, and for a mark
-without an upload, like the one TouchFile sets. Nodes whose upload ended without
-writing its blob are reverted by `ocis storage-users uploads delete-stale-nodes`,
-not by a download.
+A direct download through the CS3 API, as the share manager makes, of a node that
+is still marked as processing on disk clears the mark if the blob of the upload it
+names is written. It keeps the mark, and refuses the download, if the blob is not
+written or cannot be read right now, and for a mark without an upload, like the
+one TouchFile sets. Nodes whose upload ended without writing its blob are reverted
+by `ocis storage-users uploads delete-stale-nodes`, not by a download. A WebDAV
+GET is refused from the stat before it downloads, so it does not clear a mark that
+is still on disk.
 
 https://github.com/owncloud/reva/pull/913

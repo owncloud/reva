@@ -78,3 +78,11 @@ func readsStored(ctx context.Context, path string) (skipCache, mayCache bool) {
 	}
 	return false, true
 }
+
+// CacheInvalidator is implemented by backends that cache attributes. Dropping an
+// entry is safe without the lock: the next read misses the cache and reads what is
+// stored.
+type CacheInvalidator interface {
+	// InvalidateCache drops the cached attributes of path.
+	InvalidateCache(path string) error
+}
