@@ -32,6 +32,7 @@ import (
 
 	"github.com/owncloud/reva/v2/pkg/appctx"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
+	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 	"github.com/owncloud/reva/v2/pkg/storagespace"
@@ -244,6 +245,10 @@ func (fs *Decomposedfs) RestoreRevision(ctx context.Context, ref *provider.Refer
 		_ = f.Close()
 		_ = os.Remove(fs.lu.MetadataBackend().LockfilePath(n.InternalPath()))
 	}()
+	// decide on the stored attributes: the node read them before the lock was taken,
+	// and the cache may hold an older state
+	n.ResetXattrsCache()
+	ctx = metadata.ContextWithLockedNode(ctx, n.InternalPath())
 
 	// move current version to new revision
 	nodePath := fs.lu.InternalPath(spaceID, kp[0])

@@ -208,9 +208,13 @@ func (b MessagePackBackend) loadAttributes(ctx context.Context, path string, sou
 	ctx, span := tracer.Start(ctx, "loadAttributes")
 	defer span.End()
 	attribs := map[string][]byte{}
-	err := b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
-	if err == nil {
-		return attribs, err
+	var err error
+	skipCache, mayCache := readsStored(ctx, path)
+	if !skipCache {
+		err = b.metaCache.PullFromCache(b.cacheKey(path), &attribs)
+		if err == nil {
+			return attribs, err
+		}
 	}
 
 	metaPath := b.MetadataPath(path)
@@ -257,6 +261,9 @@ func (b MessagePackBackend) loadAttributes(ctx context.Context, path string, sou
 		}
 	}
 
+	if !mayCache {
+		return attribs, nil
+	}
 	_, subspan := tracer.Start(ctx, "metaCache.PushToCache")
 	err = b.metaCache.PushToCache(b.cacheKey(path), attribs)
 	subspan.End()
@@ -325,4 +332,9 @@ func (b MessagePackBackend) cacheKey(path string) string {
 	// the cache key shouldn't begin with a slash as some stores drop it which can cause
 	// confusion
 	return strings.TrimPrefix(path, b.rootPath+"/")
+}
+
+// InvalidateCache drops the cached attributes of path, see CacheInvalidator.
+func (b MessagePackBackend) InvalidateCache(path string) error {
+	return b.metaCache.RemoveMetadata(b.cacheKey(path))
 }
