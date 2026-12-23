@@ -21,6 +21,7 @@ package tree
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -761,6 +762,15 @@ func releaseNewNodeLock(ctx context.Context, n *node.Node, unlock metadata.Unloc
 	}
 }
 
+// removeNode purges n and everything under it, from the leaves up.
+//
+// For each node the blobs (its own and its revisions') go first and the node
+// and its metadata last, so a failure leaves that node whole: still listed,
+// still readable, and picked up again by a retried purge. A failing child does
+// not stop its siblings, and a folder is removed only once all of its children
+// are gone; the name link of every child that is gone is removed at once, so a
+// folder left behind never lists a node that no longer exists. All errors are
+// returned together. A folder that cannot be listed is not removed.
 func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.Node) error {
 	logger := appctx.GetLogger(ctx)
 
@@ -769,27 +779,25 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 	}
 
 	if n.IsDir(ctx) {
-		item, err := t.ListFolder(ctx, n)
+		children, err := t.ListFolder(ctx, n)
 		if err != nil {
-			logger.Error().Err(err).Str("path", path).Msg("error listing folder")
-		} else {
-			for _, child := range item {
-				if err := t.removeNode(ctx, child.InternalPath(), "", child); err != nil {
-					return err
-				}
+			logger.Error().Err(err).Str("path", path).Msg("error listing folder, not purging it")
+			return errors.Wrap(err, "Decomposedfs: could not list folder to purge")
+		}
+		var errs []error
+		for _, child := range children {
+			if err := t.removeNode(ctx, child.InternalPath(), "", child); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := os.Remove(filepath.Join(path, child.Name)); err != nil && !os.IsNotExist(err) {
+				logger.Error().Err(err).Str("path", path).Str("child", child.Name).Msg("error removing purged child's name link")
+				errs = append(errs, err)
 			}
 		}
-	}
-
-	// delete the actual node
-	if err := utils.RemoveItem(path); err != nil {
-		logger.Error().Err(err).Str("path", path).Msg("error purging node")
-		return err
-	}
-
-	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil {
-		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(path)).Msg("error purging node metadata")
-		return err
+		if len(errs) > 0 {
+			return stderrors.Join(errs...)
+		}
 	}
 
 	// delete blob from blobstore
@@ -800,7 +808,7 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 		}
 	}
 
-	// delete revisions
+	// delete revisions, each blob before its revision node
 	revs, err := filepath.Glob(n.InternalPath() + node.RevisionIDDelimiter + "*")
 	if err != nil {
 		logger.Error().Err(err).Str("path", n.InternalPath()+node.RevisionIDDelimiter+"*").Msg("glob failed badly")
@@ -817,11 +825,6 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 			return err
 		}
 
-		if err := utils.RemoveItem(rev); err != nil {
-			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
-			return err
-		}
-
 		if bID != "" {
 			if err := t.DeleteBlob(&node.Node{SpaceID: n.SpaceID, BlobID: bID}); err != nil {
 				logger.Error().Err(err).Str("revision", rev).Str("blobID", bID).Msg("error removing revision node blob")
@@ -829,6 +832,21 @@ func (t *Tree) removeNode(ctx context.Context, path, timeSuffix string, n *node.
 			}
 		}
 
+		if err := utils.RemoveItem(rev); err != nil {
+			logger.Error().Err(err).Str("revision", rev).Msg("error removing revision node")
+			return err
+		}
+	}
+
+	// delete the actual node
+	if err := utils.RemoveItem(path); err != nil {
+		logger.Error().Err(err).Str("path", path).Msg("error purging node")
+		return err
+	}
+
+	if err := t.lookup.MetadataBackend().Purge(ctx, path); err != nil {
+		logger.Error().Err(err).Str("path", t.lookup.MetadataBackend().MetadataPath(path)).Msg("error purging node metadata")
+		return err
 	}
 
 	return nil

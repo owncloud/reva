@@ -20,6 +20,7 @@ package decomposedfs_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -399,6 +400,120 @@ var _ = Describe("Recycle", func() {
 				}
 				_, err = os.Stat(folder.InternalPath())
 				Expect(os.IsNotExist(err)).To(BeTrue())
+			})
+		})
+
+		When("the blob store fails part-way through a purge", func() {
+			BeforeEach(func() {
+				registerPermissions(env.Permissions, "25b69780-5f39-43be-a7ac-a9b9e9fe4230", &provider.ResourcePermissions{
+					CreateContainer:    true,
+					Delete:             true,
+					ListContainer:      true,
+					ListRecycle:        true,
+					PurgeRecycle:       true,
+					RestoreRecycleItem: true,
+					Stat:               true,
+				})
+			})
+
+			AfterEach(func() {
+				env.Cleanup()
+			})
+
+			It("leaves every remaining node whole, and a retried purge finishes the job", func() {
+				var (
+					mu       sync.Mutex
+					blobs    = map[string]bool{}
+					deletes  int
+					failFrom = 7 // the 7th and every later delete fails, as in a store outage
+				)
+				env.Blobstore.On("Delete", mock.Anything).Return(func(n *node.Node) error {
+					mu.Lock()
+					defer mu.Unlock()
+					deletes++
+					if failFrom > 0 && deletes >= failFrom {
+						return errors.New("store unavailable")
+					}
+					delete(blobs, n.BlobID)
+					return nil
+				})
+
+				// /archive/<4 subfolders>/<5 files each>
+				_, err := env.CreateTestDir("/archive", &provider.Reference{ResourceId: env.SpaceRootRes})
+				Expect(err).ToNot(HaveOccurred())
+				var files []*node.Node
+				for i := 0; i < 4; i++ {
+					sub, err := env.CreateTestDir(fmt.Sprintf("/archive/sub%d", i), &provider.Reference{ResourceId: env.SpaceRootRes})
+					Expect(err).ToNot(HaveOccurred())
+					for j := 0; j < 5; j++ {
+						f, err := env.CreateTestFile(fmt.Sprintf("file%d", j), fmt.Sprintf("0000%d%d00-0000-0000-0000-000000000000", i, j), sub.ID, sub.SpaceID, 1)
+						Expect(err).ToNot(HaveOccurred())
+						files = append(files, f)
+						blobs[f.BlobID] = true
+					}
+				}
+
+				_, err = env.Fs.Delete(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: "/archive"})
+				Expect(err).ToNot(HaveOccurred())
+				items, err := env.Fs.ListRecycle(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes}, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(items).To(HaveLen(1))
+				key := items[0].Key
+
+				// First purge: fails part-way.
+				err = env.Fs.PurgeRecycleItem(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes}, key, "")
+				Expect(err).To(HaveOccurred())
+
+				items, err = env.Fs.ListRecycle(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes}, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(items).To(HaveLen(1), "a failed purge keeps the item in the trash so it can be retried")
+
+				// Every file is either gone with its blob, or still there with its blob: none is half-deleted.
+				gone, kept := 0, 0
+				for _, f := range files {
+					_, statErr := os.Stat(f.InternalPath())
+					switch {
+					case os.IsNotExist(statErr):
+						Expect(blobs).ToNot(HaveKey(f.BlobID), "a removed node's blob is deleted")
+						gone++
+					case statErr == nil:
+						Expect(blobs).To(HaveKey(f.BlobID), "a remaining node still has its blob")
+						kept++
+					default:
+						Fail(statErr.Error())
+					}
+				}
+				Expect(gone).To(BeNumerically(">", 0))
+				Expect(kept).To(BeNumerically(">", 0))
+
+				// No folder left behind lists a child that no longer exists.
+				danglingLinks := 0
+				Expect(filepath.Walk(env.Root, func(p string, info os.FileInfo, err error) error {
+					if err != nil || info.Mode()&os.ModeSymlink == 0 {
+						return nil
+					}
+					if _, err := os.Stat(p); os.IsNotExist(err) {
+						danglingLinks++
+					}
+					return nil
+				})).To(Succeed())
+				Expect(danglingLinks).To(BeZero(), "no name link points at a purged node")
+
+				// Retry with the store back: the purge completes.
+				mu.Lock()
+				failFrom = 0
+				mu.Unlock()
+				err = env.Fs.PurgeRecycleItem(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes}, key, "")
+				Expect(err).ToNot(HaveOccurred())
+
+				items, err = env.Fs.ListRecycle(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes}, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(items).To(BeEmpty())
+				Expect(blobs).To(BeEmpty())
+				for _, f := range files {
+					_, err := os.Stat(f.InternalPath())
+					Expect(os.IsNotExist(err)).To(BeTrue(), "node %s should be gone", filepath.Base(f.InternalPath()))
+				}
 			})
 		})
 	})
