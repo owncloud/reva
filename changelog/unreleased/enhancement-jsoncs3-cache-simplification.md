@@ -14,6 +14,10 @@ The metadata storage caches the machine token and uses the context of the
 caller. A listing of received shares stops after a time budget and returns an
 error. A share with a `null` grantee does not panic the decoder any more.
 
+After a conflict, a write waits for the backoff before it downloads the
+document again. A panic in the read of a document is now an error with the
+stack in the log. It does not stop the process.
+
 The module now needs Go 1.27.3.
 
 There are three new settings of the driver: `list_timeout` (default 10
