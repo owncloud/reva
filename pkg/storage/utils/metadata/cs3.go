@@ -44,6 +44,7 @@ import (
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
 	"github.com/owncloud/reva/v2/pkg/errtypes"
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
+	"github.com/owncloud/reva/v2/pkg/token/tokencache"
 	rtrace "github.com/owncloud/reva/v2/pkg/trace"
 	"github.com/owncloud/reva/v2/pkg/utils"
 )
@@ -112,19 +113,21 @@ type CS3 struct {
 	machineAuthAPIKey string
 	authRPCTimeout    time.Duration
 	now               func() time.Time // clock of the token cache, replaced in tests
-	tokens            tokenCache
+	tokens            tokencache.Cache
 
 	dataGatewayClient *http.Client
 }
 
 // NewCS3 returns a new CS3 instance. Use an authenticated context and be sure to define SpaceRoot manually.
 func NewCS3(gwAddr, providerAddr string) (s *CS3) {
-	return &CS3{
+	cs3 := &CS3{
 		providerAddr:      providerAddr,
 		gatewayAddr:       gwAddr,
 		authRPCTimeout:    defaultAuthRPCTimeout,
 		dataGatewayClient: &http.Client{Transport: dataGatewayTransport},
 	}
+	cs3.tokens.Now = cs3.clock
+	return cs3
 }
 
 // NewCS3Storage returns a new cs3 storage instance. Context passed to methods is irrelevant as the service user will be used.

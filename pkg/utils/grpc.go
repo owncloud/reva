@@ -2,9 +2,13 @@ package utils
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	group "github.com/cs3org/go-cs3apis/cs3/identity/group/v1beta1"
@@ -14,6 +18,7 @@ import (
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
 	storageprovider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	ctxpkg "github.com/owncloud/reva/v2/pkg/ctx"
+	"github.com/owncloud/reva/v2/pkg/token/tokencache"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -29,6 +34,40 @@ var (
 )
 
 var _errStatusCodeTmpl = "unexpected status code while %s: %v"
+
+// serviceUserTokenMaxAge limits the time that a service user token stays in
+// the cache. The callers use the token for several calls, so the cache cannot
+// get a new token and retry when a service rejects the token. The limit sets
+// the maximum time that a rejected token stays in use.
+const serviceUserTokenMaxAge = 5 * time.Minute
+
+var (
+	// serviceUserTokenClock is the clock of the token cache. Tests replace it.
+	serviceUserTokenClock = time.Now
+	// serviceUserAuthTimeout limits the shared Authenticate call. The cancel
+	// of one caller does not stop the shared call, so the call needs a limit
+	// of its own.
+	serviceUserAuthTimeout = 10 * time.Second
+
+	// serviceUserTokens holds one *tokencache.Cache for each service user
+	// and secret.
+	serviceUserTokens sync.Map
+)
+
+// serviceUserTokenCache returns the token cache of a service user. The key
+// contains a hash of the secret, so a new secret never gets an old token.
+func serviceUserTokenCache(serviceUserID, serviceUserSecret string) *tokencache.Cache {
+	sum := sha256.Sum256([]byte(serviceUserSecret))
+	key := serviceUserID + "\x00" + hex.EncodeToString(sum[:])
+	if c, ok := serviceUserTokens.Load(key); ok {
+		return c.(*tokencache.Cache)
+	}
+	c, _ := serviceUserTokens.LoadOrStore(key, &tokencache.Cache{
+		MaxAge: serviceUserTokenMaxAge,
+		Now:    func() time.Time { return serviceUserTokenClock() },
+	})
+	return c.(*tokencache.Cache)
+}
 
 // Package error checkers
 var (
@@ -52,8 +91,21 @@ func GetServiceUserContextWithContext(ctx context.Context, gwc gateway.GatewayAP
 	return metadata.AppendToOutgoingContext(ctx, ctxpkg.TokenHeader, token), nil
 }
 
-// GetServiceUserToken returns a reva authentication token for the given service user
+// GetServiceUserToken returns a reva authentication token for the given service user.
+//
+// The token stays in a cache until 80 % of its lifetime is over, or for
+// serviceUserTokenMaxAge. Parallel callers share one Authenticate call. A
+// caller stops to wait when ctx ends. The cancel of one caller does not stop
+// the shared call, and serviceUserAuthTimeout limits that call.
 func GetServiceUserToken(ctx context.Context, gwc gateway.GatewayAPIClient, serviceUserID string, serviceUserSecret string) (string, error) {
+	return serviceUserTokenCache(serviceUserID, serviceUserSecret).Fetch(ctx, func() (string, error) {
+		authCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serviceUserAuthTimeout)
+		defer cancel()
+		return authenticateServiceUser(authCtx, gwc, serviceUserID, serviceUserSecret)
+	})
+}
+
+func authenticateServiceUser(ctx context.Context, gwc gateway.GatewayAPIClient, serviceUserID string, serviceUserSecret string) (string, error) {
 	authRes, err := gwc.Authenticate(ctx, &gateway.AuthenticateRequest{
 		Type:         "serviceaccounts",
 		ClientId:     serviceUserID,

@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"sync"
 	"time"
 
 	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
-	"github.com/golang-jwt/jwt/v5"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -23,72 +20,6 @@ import (
 	"github.com/owncloud/reva/v2/pkg/rgrpc/todo/pool"
 	rtrace "github.com/owncloud/reva/v2/pkg/trace"
 )
-
-// tokenRefreshFraction is the part of the lifetime of a machine token after
-// which the storage gets a new token. The storage never uses a token that is
-// close to its end.
-const tokenRefreshFraction = 0.8
-
-// tokenCache holds the machine token of one CS3 instance.
-type tokenCache struct {
-	mu        sync.Mutex
-	token     string
-	refreshAt time.Time
-
-	// group lets parallel callers share one Authenticate call.
-	group singleflight.Group
-}
-
-// get returns the cached token when it is still valid.
-func (c *tokenCache) get(now time.Time) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.token == "" || !now.Before(c.refreshAt) {
-		return "", false
-	}
-	return c.token, true
-}
-
-func (c *tokenCache) set(token string, refreshAt time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.token, c.refreshAt = token, refreshAt
-}
-
-// invalidate removes the token from the cache. It keeps a newer token that
-// another caller stored in the meantime.
-func (c *tokenCache) invalidate(token string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.token == token {
-		c.token, c.refreshAt = "", time.Time{}
-	}
-}
-
-// tokenRefreshTime returns the time at which the token must be replaced. It
-// reads the claims of the token and does not verify the signature: the
-// storage only needs the lifetime, and the services verify the token on each
-// call. It returns false when the token has no usable expiry. The storage
-// does not cache such a token.
-func tokenRefreshTime(token string, now time.Time) (time.Time, bool) {
-	var claims jwt.RegisteredClaims
-	if _, _, err := jwt.NewParser().ParseUnverified(token, &claims); err != nil || claims.ExpiresAt == nil {
-		return time.Time{}, false
-	}
-	start := now
-	if claims.IssuedAt != nil && claims.IssuedAt.Before(now) {
-		start = claims.IssuedAt.Time
-	}
-	lifetime := claims.ExpiresAt.Sub(start)
-	if lifetime <= 0 {
-		return time.Time{}, false
-	}
-	refreshAt := start.Add(time.Duration(float64(lifetime) * tokenRefreshFraction))
-	if !refreshAt.After(now) {
-		return time.Time{}, false
-	}
-	return refreshAt, true
-}
 
 func (cs3 *CS3) clock() time.Time {
 	if cs3.now != nil {
@@ -159,7 +90,7 @@ func (cs3 *CS3) withAuth(ctx context.Context, call func(ctx context.Context) err
 		return err
 	}
 	appctx.GetLogger(ctx).Debug().Msg("cs3: machine token rejected, get a new token")
-	cs3.tokens.invalidate(token)
+	cs3.tokens.Invalidate(token)
 	authCtx, _, err = cs3.authContext(ctx)
 	if err != nil {
 		return err
@@ -190,22 +121,12 @@ func (cs3 *CS3) authContext(ctx context.Context) (context.Context, string, error
 // share one Authenticate call. A cancel of the caller does not stop the wait.
 // The wait ends with the timeout of the Authenticate call.
 func (cs3 *CS3) machineToken(ctx context.Context) (string, error) {
-	if token, ok := cs3.tokens.get(cs3.clock()); ok {
-		return token, nil
-	}
-	res := <-cs3.tokens.group.DoChan("authenticate", func() (any, error) {
-		if token, ok := cs3.tokens.get(cs3.clock()); ok {
-			return token, nil
-		}
+	return cs3.tokens.Fetch(context.Background(), func() (string, error) {
 		return cs3.authenticate(ctx)
 	})
-	if res.Err != nil {
-		return "", res.Err
-	}
-	return res.Val.(string), nil
 }
 
-// authenticate gets a new machine token from the gateway and stores it. The
+// authenticate gets a new machine token from the gateway. The
 // Authenticate call does not use the cancel of the caller.
 func (cs3 *CS3) authenticate(ctx context.Context) (string, error) {
 	// Start from a new context. Then the outgoing token and the cancel of the
@@ -254,9 +175,6 @@ func (cs3 *CS3) authenticate(ctx context.Context) (string, error) {
 	}
 	if authRes.GetStatus().GetCode() != rpc.Code_CODE_OK {
 		return "", errtypes.NewErrtypeFromStatus(authRes.GetStatus())
-	}
-	if refreshAt, ok := tokenRefreshTime(authRes.Token, cs3.clock()); ok {
-		cs3.tokens.set(authRes.Token, refreshAt)
 	}
 	return authRes.Token, nil
 }
