@@ -666,6 +666,10 @@ func (n *Node) IsDir(ctx context.Context) bool {
 func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissions, mdKeys, fieldMask []string, returnBasename bool) (ri *provider.ResourceInfo, err error) {
 	sublog := appctx.GetLogger(ctx).With().Str("spaceid", n.SpaceID).Str("nodeid", n.ID).Logger()
 
+	// First: if the cached attributes turn out to be stale, IsProcessing goes on with
+	// the stored ones, and every field below has to come from the same state.
+	processing := n.IsProcessing(ctx)
+
 	var fn string
 	nodeType := n.Type(ctx)
 
@@ -704,7 +708,7 @@ func (n *Node) AsResourceInfo(ctx context.Context, rp *provider.ResourcePermissi
 		Name: n.Name,
 	}
 
-	if n.IsProcessing(ctx) {
+	if processing {
 		ri.Opaque = utils.AppendPlainToOpaque(ri.Opaque, "status", "processing")
 	}
 
@@ -1248,18 +1252,64 @@ func (n *Node) UnmarkProcessing(ctx context.Context, uploadID string) error {
 	// we currently have to decrease the counter for every processing run to match the incrases
 	metrics.UploadProcessing.Sub(1)
 
+	// Check and remove the mark in one step under the node's lock, on the stored
+	// attributes: the cached ones can be older than what this upload wrote, if a reader
+	// that missed the cache put the state from before the upload into it. Deciding on
+	// that would leave the mark of this finished upload behind.
+	f, err := lockedfile.OpenFile(n.lu.MetadataBackend().LockfilePath(n.InternalPath()), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			appctx.GetLogger(ctx).Error().Err(cerr).Str("nodeid", n.ID).Msg("could not close unmark-processing lock")
+		}
+	}()
+	n.ResetXattrsCache()
+	ctx = metadata.ContextWithLockedNode(ctx, n.InternalPath())
+
 	v, _ := n.XattrString(ctx, prefixes.StatusPrefix)
 	if v != ProcessingStatus+uploadID {
 		// file started another postprocessing later - do not remove
 		return nil
 	}
-	return n.RemoveXattr(ctx, prefixes.StatusPrefix, true)
+	return n.RemoveXattr(ctx, prefixes.StatusPrefix, false)
 }
 
 // IsProcessing returns true if the node is currently being processed
 func (n *Node) IsProcessing(ctx context.Context) bool {
 	v, err := n.XattrString(ctx, prefixes.StatusPrefix)
-	return err == nil && strings.HasPrefix(v, ProcessingStatus)
+	if err != nil || !strings.HasPrefix(v, ProcessingStatus) {
+		return false
+	}
+	// The cached attributes can be older than the stored ones: a reader that missed
+	// the cache may have put the state from before an upload cleared the mark into
+	// it. Confirm the mark with what is stored, without caching what is read.
+	backend := n.lu.MetadataBackend()
+	attrs, err := backend.All(metadata.ContextWithStoredRead(ctx, n.InternalPath()), n.InternalPath())
+	if err != nil {
+		return true
+	}
+	if _, ok := attrs[prefixes.IDAttr]; !ok {
+		// nothing is stored right now, e.g. during a purge or a move: nothing refutes
+		// the mark
+		return true
+	}
+	if strings.HasPrefix(string(attrs[prefixes.StatusPrefix]), ProcessingStatus) {
+		return true
+	}
+	// The cache is stale: go on with what is stored, also for the blob to read, and
+	// drop the entry so the next read gets the stored state too.
+	n.xattrsCache = attrs
+	if blobID, blobsize, err := n.lu.ReadBlobIDAndSizeAttr(ctx, n.InternalPath(), attrs); err == nil {
+		n.BlobID, n.Blobsize = blobID, blobsize
+	}
+	if c, ok := backend.(metadata.CacheInvalidator); ok {
+		if err := c.InvalidateCache(n.InternalPath()); err != nil {
+			appctx.GetLogger(ctx).Debug().Err(err).Str("nodeid", n.ID).Msg("could not drop a stale cache entry")
+		}
+	}
+	return false
 }
 
 // ProcessingID returns the latest upload session id

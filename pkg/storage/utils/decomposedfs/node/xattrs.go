@@ -215,3 +215,8 @@ func (n *Node) XattrUint64(ctx context.Context, key string) (uint64, error) {
 	}
 	return strconv.ParseUint(b, 10, 64)
 }
+
+// ResetXattrsCache drops the attributes the node read, so the next read reads them anew.
+func (n *Node) ResetXattrsCache() {
+	n.xattrsCache = nil
+}

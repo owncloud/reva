@@ -294,6 +294,8 @@ func (store OcisStore) updateExistingNode(ctx context.Context, session *OcisSess
 		// NOTE: to prevent stale NFS file handles do not remove lock file!
 		return f.Close()
 	}
+	// decide on the stored attributes, not on what a reader may have cached meanwhile
+	ctx = metadata.ContextWithLockedNode(ctx, targetPath)
 
 	old, _ := node.ReadNode(ctx, store.lu, spaceID, n.ID, false, nil, false)
 	if _, err := node.CheckQuota(ctx, n.SpaceRoot, true, uint64(old.Blobsize), fsize); err != nil {

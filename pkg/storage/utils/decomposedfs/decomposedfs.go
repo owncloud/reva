@@ -1130,7 +1130,23 @@ func (fs *Decomposedfs) Download(ctx context.Context, ref *provider.Reference, o
 	var reader io.ReadCloser
 	if openReaderFunc(ri) {
 		if n.IsProcessing(ctx) {
-			return nil, nil, errtypes.TooEarly(n.ID)
+			if !fs.clearStaleProcessing(ctx, n) {
+				return nil, nil, errtypes.TooEarly(n.ID)
+			}
+			// what was read before may have come from the outdated cache entry
+			if n, err = fs.lu.NodeFromResource(ctx, ref); err != nil {
+				return nil, nil, err
+			}
+			if !n.Exists {
+				return nil, nil, errtypes.NotFound(filepath.Join(n.ParentID, n.Name))
+			}
+			// an upload may have started since the lock was released
+			if n.IsProcessing(ctx) {
+				return nil, nil, errtypes.TooEarly(n.ID)
+			}
+			if ri, err = n.AsResourceInfo(ctx, rp, nil, []string{"size", "mimetype", "etag"}, true); err != nil {
+				return nil, nil, err
+			}
 		}
 		reader, err = fs.tp.ReadBlob(n)
 		if err != nil {
