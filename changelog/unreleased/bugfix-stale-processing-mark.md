@@ -25,5 +25,5 @@ and for a mark without an upload, like the one TouchFile sets. A WebDAV GET is
 refused from the stat before it downloads, so it does not clear a mark that is
 still on disk.
 
-https://github.com/owncloud/reva/pull/XXXX
+https://github.com/owncloud/reva/pull/917
 https://github.com/owncloud/reva/pull/913
