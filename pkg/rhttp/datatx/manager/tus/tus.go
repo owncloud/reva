@@ -179,6 +179,13 @@ func (m *manager) Handler(coord upload.Coordinator, _ storage.FS) (http.Handler,
 			defer func() {
 				metrics.UploadsActive.Sub(1)
 			}()
+			// A completed upload stays on disk until async postprocessing commits it.
+			// Reject further chunks immediately with 404 instead of letting tusd
+			// answer 409 (offset mismatch) while cleanup is still pending.
+			if uploadCompleted(r.Context(), coord, path.Base(r.URL.Path)) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			// Store Upload-Checksum into the session before tusd processes the chunk.
 			// tusd v2 dropped built-in checksum support; we bridge the gap so that
 			// FinishUpload can verify the checksum once all bytes have arrived.
@@ -220,6 +227,18 @@ func (m *manager) Handler(coord upload.Coordinator, _ storage.FS) (http.Handler,
 	}))
 
 	return h, nil
+}
+
+// uploadCompleted reports whether all declared bytes have been received.
+// The session is only removed after postprocessing commits, so its existence
+// alone does not tell a client whether the upload is still resumable.
+func uploadCompleted(ctx context.Context, coord upload.Coordinator, id string) bool {
+	up, err := coord.GetUpload(ctx, id)
+	if err != nil {
+		return false
+	}
+	info, err := up.GetInfo(ctx)
+	return err == nil && !info.SizeIsDeferred && info.Offset == info.Size
 }
 
 func setHeaders(coord upload.Coordinator, w http.ResponseWriter, r *http.Request) {
