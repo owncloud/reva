@@ -65,25 +65,36 @@ func TestPatchCompletedUploadReturns404(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		up         tusd.Upload
+		offset     string
 		wantStatus int
 	}{
 		{
 			name:       "completed session pending postprocessing",
 			up:         &stubUpload{info: tusd.FileInfo{ID: "id", Size: 10, Offset: 10}},
+			offset:     "3",
 			wantStatus: http.StatusNotFound,
 		},
 		{
+			name:       "completed session retried at final offset",
+			up:         &stubUpload{info: tusd.FileInfo{ID: "id", Size: 10, Offset: 10}},
+			offset:     "10",
+			wantStatus: http.StatusNoContent,
+		},
+		{
 			name:       "session already cleaned up",
+			offset:     "3",
 			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:       "incomplete session",
 			up:         &stubUpload{info: tusd.FileInfo{ID: "id", Size: 10, Offset: 3}},
+			offset:     "3",
 			wantStatus: http.StatusNoContent,
 		},
 		{
 			name:       "deferred length session",
 			up:         &stubUpload{info: tusd.FileInfo{ID: "id", SizeIsDeferred: true, Offset: 3}},
+			offset:     "3",
 			wantStatus: http.StatusNoContent,
 		},
 	} {
@@ -105,7 +116,7 @@ func TestPatchCompletedUploadReturns404(t *testing.T) {
 			}
 			req.Header.Set("Tus-Resumable", "1.0.0")
 			req.Header.Set("Content-Type", "application/offset+octet-stream")
-			req.Header.Set("Upload-Offset", "3")
+			req.Header.Set("Upload-Offset", tc.offset)
 
 			res, err := srv.Client().Do(req)
 			if err != nil {

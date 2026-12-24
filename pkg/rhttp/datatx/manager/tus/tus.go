@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"strconv"
 
 	provider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
 	"github.com/mitchellh/mapstructure"
@@ -180,9 +181,11 @@ func (m *manager) Handler(coord upload.Coordinator, _ storage.FS) (http.Handler,
 				metrics.UploadsActive.Sub(1)
 			}()
 			// A completed upload stays on disk until async postprocessing commits it.
-			// Reject further chunks immediately with 404 instead of letting tusd
-			// answer 409 (offset mismatch) while cleanup is still pending.
-			if uploadCompleted(r.Context(), coord, path.Base(r.URL.Path)) {
+			// Reject a stale offset immediately with 404 instead of letting tusd
+			// answer 409 while cleanup is still pending. A PATCH at the final
+			// offset is left to tusd, which answers 204 for a retried last chunk.
+			if offset, err := strconv.ParseInt(r.Header.Get(net.HeaderUploadOffset), 10, 64); err == nil &&
+				uploadCompleted(r.Context(), coord, path.Base(r.URL.Path), offset) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
@@ -229,16 +232,18 @@ func (m *manager) Handler(coord upload.Coordinator, _ storage.FS) (http.Handler,
 	return h, nil
 }
 
-// uploadCompleted reports whether all declared bytes have been received.
-// The session is only removed after postprocessing commits, so its existence
-// alone does not tell a client whether the upload is still resumable.
-func uploadCompleted(ctx context.Context, coord upload.Coordinator, id string) bool {
+// uploadCompleted reports whether all declared bytes have been received and
+// the request resumes from a stale offset. The session is only removed after
+// postprocessing commits, so its existence alone does not tell a client whether
+// the upload is still resumable. tusd answers 204 for a PATCH at the final
+// offset, keeping retried last chunks idempotent.
+func uploadCompleted(ctx context.Context, coord upload.Coordinator, id string, offset int64) bool {
 	up, err := coord.GetUpload(ctx, id)
 	if err != nil {
 		return false
 	}
 	info, err := up.GetInfo(ctx)
-	return err == nil && !info.SizeIsDeferred && info.Offset == info.Size
+	return err == nil && !info.SizeIsDeferred && info.Offset == info.Size && offset != info.Size
 }
 
 func setHeaders(coord upload.Coordinator, w http.ResponseWriter, r *http.Request) {
