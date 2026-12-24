@@ -67,6 +67,9 @@ func NewUnary(m map[string]interface{}) (grpc.UnaryServerInterceptor, int, error
 		// Register a slot for typed DeleteStorageSpace results
 		ctx = storagespace.ContextRegisterDeleteStorageSpaceResultSlot(ctx)
 
+		// Register a slot for the item a PurgeRecycle removed
+		ctx = storagespace.ContextRegisterPurgeResultSlot(ctx)
+
 		res, err := handler(ctx, req)
 		if err != nil {
 			return res, err
@@ -154,7 +157,7 @@ func NewUnary(m map[string]interface{}) (grpc.UnaryServerInterceptor, int, error
 			}
 		case *provider.PurgeRecycleResponse:
 			if isSuccess(v) {
-				ev = ItemPurged(v, req.(*provider.PurgeRecycleRequest), executant)
+				ev = ItemPurged(v, req.(*provider.PurgeRecycleRequest), storagespace.ContextGetPurgeResult(ctx), executant)
 			}
 		case *provider.RestoreRecycleItemResponse:
 			if isSuccess(v) {

@@ -37,6 +37,7 @@ import (
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/lookup"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/metadata/prefixes"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
+	"github.com/owncloud/reva/v2/pkg/storagespace"
 )
 
 type DecomposedfsTrashbin struct {
@@ -431,8 +432,15 @@ func (tb *DecomposedfsTrashbin) PurgeRecycleItem(ctx context.Context, ref *provi
 		return errtypes.NotFound(key)
 	}
 
+	// Remember the item's id now: the purge appends the trash suffix to rn.ID.
+	purgedID := &provider.ResourceId{SpaceId: rn.SpaceID, OpaqueId: rn.ID}
+
 	// Run the purge func
-	return purgeFunc()
+	if err := purgeFunc(); err != nil {
+		return err
+	}
+	storagespace.ContextSetPurgeResult(ctx, &storage.PurgeResult{ResourceId: purgedID})
+	return nil
 }
 
 // EmptyRecycle empties the trash
@@ -448,6 +456,8 @@ func (tb *DecomposedfsTrashbin) EmptyRecycle(ctx context.Context, ref *provider.
 		return err
 	}
 
+	// Emptying the trash names no single item: clear what each purge reported.
+	defer storagespace.ContextSetPurgeResult(ctx, nil)
 	for _, i := range items {
 		if err := tb.PurgeRecycleItem(ctx, ref, i.Key, ""); err != nil {
 			return err

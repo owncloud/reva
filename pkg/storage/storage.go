@@ -238,6 +238,23 @@ type FS interface {
 	GetHome(ctx context.Context) (string, error)
 }
 
+// PurgeResult is written by a storage driver that purged a single recycle item,
+// via storagespace.ContextSetPurgeResult. It carries the data the events
+// middleware needs to name the purged item in the ItemPurged event.
+type PurgeResult struct {
+	// ResourceId is the identifier the purged item had before it was trashed,
+	// used as ItemPurged.ID in the published event.
+	ResourceId *provider.ResourceId
+}
+
+// GetResourceId returns the purged item's id, or nil for a nil result.
+func (r *PurgeResult) GetResourceId() *provider.ResourceId {
+	if r == nil {
+		return nil
+	}
+	return r.ResourceId
+}
+
 // DeleteResult is returned by FS.Delete on success. It carries the data the
 // storageprovider wrapper needs to publish the ItemTrashed event.
 type DeleteResult struct {

@@ -396,3 +396,60 @@ func TestShareRemovedGranteeIDs(t *testing.T) {
 		assert.Nil(t, ev.GranteeGroupID)
 	})
 }
+
+func TestItemPurged(t *testing.T) {
+	executant := &user.User{Id: &user.UserId{OpaqueId: "executant-id"}}
+	req := &provider.PurgeRecycleRequest{
+		Ref: &provider.Reference{ResourceId: &provider.ResourceId{StorageId: "storage-1", SpaceId: "space-1", OpaqueId: "space-1"}},
+		Key: "item-key",
+	}
+	res := &provider.PurgeRecycleResponse{}
+
+	tests := []struct {
+		name   string
+		result *storage.PurgeResult
+		wantID *provider.ResourceId
+	}{
+		{
+			name:   "decomposedfs flow: the purged item is named, StorageId filled from the request",
+			result: &storage.PurgeResult{ResourceId: &provider.ResourceId{SpaceId: "space-1", OpaqueId: "purged-node"}},
+			wantID: &provider.ResourceId{StorageId: "storage-1", SpaceId: "space-1", OpaqueId: "purged-node"},
+		},
+		{
+			name:   "a StorageId set by the driver is kept",
+			result: &storage.PurgeResult{ResourceId: &provider.ResourceId{StorageId: "storage-2", SpaceId: "space-1", OpaqueId: "purged-node"}},
+			wantID: &provider.ResourceId{StorageId: "storage-2", SpaceId: "space-1", OpaqueId: "purged-node"},
+		},
+		{
+			name:   "no result (trash emptied, or a driver that does not report it): no ID",
+			result: nil,
+			wantID: nil,
+		},
+		{
+			name:   "empty result: no ID",
+			result: &storage.PurgeResult{},
+			wantID: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := ItemPurged(res, req, tc.result, executant)
+			if tc.wantID == nil {
+				assert.Nil(t, ev.ID)
+			} else {
+				require.NotNil(t, ev.ID)
+				assert.Equal(t, tc.wantID.GetStorageId(), ev.ID.GetStorageId())
+				assert.Equal(t, tc.wantID.GetSpaceId(), ev.ID.GetSpaceId())
+				assert.Equal(t, tc.wantID.GetOpaqueId(), ev.ID.GetOpaqueId())
+			}
+			assert.Equal(t, req.Ref, ev.Ref)
+			assert.Equal(t, executant.GetId(), ev.Executant)
+		})
+	}
+	// The driver's result is copied, not aliased.
+	r := &storage.PurgeResult{ResourceId: &provider.ResourceId{SpaceId: "space-1", OpaqueId: "purged-node"}}
+	ev := ItemPurged(res, req, r, executant)
+	ev.ID.OpaqueId = "changed"
+	assert.Equal(t, "purged-node", r.ResourceId.OpaqueId)
+}
