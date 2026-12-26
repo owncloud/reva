@@ -660,16 +660,23 @@ func (t *Tree) PurgeRecycleItemFunc(ctx context.Context, spaceid, key string, pa
 		}
 
 		// delete item link in trash
-		deletePath := trashItem
 		if path != "" && path != "/" {
+			// An item inside a trashed folder: remove only its name link. RemoveItem
+			// would also remove the folder's node directory once it is empty,
+			// leaving the trash entry pointing at nothing.
 			resolvedTrashRoot, err := filepath.EvalSymlinks(trashItem)
 			if err != nil {
 				return errors.Wrap(err, "Decomposedfs: could not resolve trash root")
 			}
-			deletePath = filepath.Join(resolvedTrashRoot, path)
+			deletePath := filepath.Join(resolvedTrashRoot, path)
+			if err := os.Remove(deletePath); err != nil && !os.IsNotExist(err) {
+				logger.Error().Err(err).Str("deletePath", deletePath).Msg("error deleting trash item")
+				return err
+			}
+			return nil
 		}
-		if err = utils.RemoveItem(deletePath); err != nil {
-			logger.Error().Err(err).Str("deletePath", deletePath).Msg("error deleting trash item")
+		if err = utils.RemoveItem(trashItem); err != nil {
+			logger.Error().Err(err).Str("deletePath", trashItem).Msg("error deleting trash item")
 			return err
 		}
 

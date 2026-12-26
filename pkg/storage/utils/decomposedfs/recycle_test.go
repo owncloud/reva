@@ -401,6 +401,56 @@ var _ = Describe("Recycle", func() {
 				Expect(os.IsNotExist(err)).To(BeTrue())
 			})
 		})
+
+		When("the last item inside a trashed folder is purged", func() {
+			BeforeEach(func() {
+				registerPermissions(env.Permissions, "25b69780-5f39-43be-a7ac-a9b9e9fe4230", &provider.ResourcePermissions{
+					InitiateFileUpload: true,
+					CreateContainer:    true,
+					Delete:             true,
+					ListContainer:      true,
+					ListRecycle:        true,
+					PurgeRecycle:       true,
+					RestoreRecycleItem: true,
+					Stat:               true,
+				})
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+			})
+
+			AfterEach(func() {
+				env.Cleanup()
+			})
+
+			It("keeps the folder in the trash, empty and restorable", func() {
+				root := &provider.Reference{ResourceId: env.SpaceRootRes}
+				folder, err := env.CreateTestDir("/onlyone", root)
+				Expect(err).ToNot(HaveOccurred())
+				only, err := env.CreateTestFile("only.txt", "only-blob", folder.ID, folder.SpaceID, 1)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = env.Fs.Delete(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: "/onlyone"})
+				Expect(err).ToNot(HaveOccurred())
+				items, err := env.Fs.ListRecycle(env.Ctx, root, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(items).To(HaveLen(1))
+				key := items[0].Key
+
+				Expect(env.Fs.PurgeRecycleItem(env.Ctx, root, key, "/only.txt")).To(Succeed())
+
+				_, err = os.Stat(only.InternalPath())
+				Expect(os.IsNotExist(err)).To(BeTrue(), "the purged file's node is gone")
+				items, err = env.Fs.ListRecycle(env.Ctx, root, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(items).To(HaveLen(1), "the folder is still in the trash")
+				inside, err := env.Fs.ListRecycle(env.Ctx, root, key, "/")
+				Expect(err).ToNot(HaveOccurred())
+				Expect(inside).To(BeEmpty())
+
+				_, err = env.Fs.RestoreRecycleItem(env.Ctx, root, key, "", nil)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = os.Stat(folder.InternalPath())
+				Expect(err).ToNot(HaveOccurred(), "the restored folder exists")
+			})
+		})
 	})
 	Context("with insufficient permissions", func() {
 		When("a user who can only read from a drive", func() {
