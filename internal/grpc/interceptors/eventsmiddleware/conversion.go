@@ -307,9 +307,23 @@ func ItemMoved(r *provider.MoveResponse, req *provider.MoveRequest, result *stor
 	}
 }
 
-// ItemPurged converts the response to an event
-func ItemPurged(r *provider.PurgeRecycleResponse, req *provider.PurgeRecycleRequest, executant *user.User) events.ItemPurged {
+// ItemPurged converts the response to an event. ID names the purged item when
+// the storage driver reported one (a single item purged); it stays nil when the
+// whole trash was emptied or the driver does not report it.
+func ItemPurged(r *provider.PurgeRecycleResponse, req *provider.PurgeRecycleRequest, result *storage.PurgeResult, executant *user.User) events.ItemPurged {
+	var id *provider.ResourceId
+	if rid := result.GetResourceId(); rid != nil {
+		id = &provider.ResourceId{
+			StorageId: rid.GetStorageId(),
+			SpaceId:   rid.GetSpaceId(),
+			OpaqueId:  rid.GetOpaqueId(),
+		}
+		if id.StorageId == "" {
+			id.StorageId = req.GetRef().GetResourceId().GetStorageId()
+		}
+	}
 	return events.ItemPurged{
+		ID:                id,
 		Executant:         executant.GetId(),
 		Ref:               req.Ref,
 		Timestamp:         utils.TSNow(),

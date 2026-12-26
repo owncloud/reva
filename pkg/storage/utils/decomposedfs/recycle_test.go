@@ -39,6 +39,7 @@ import (
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/node"
 	"github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/permissions/mocks"
 	helpers "github.com/owncloud/reva/v2/pkg/storage/utils/decomposedfs/testhelpers"
+	"github.com/owncloud/reva/v2/pkg/storagespace"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -399,6 +400,74 @@ var _ = Describe("Recycle", func() {
 				}
 				_, err = os.Stat(folder.InternalPath())
 				Expect(os.IsNotExist(err)).To(BeTrue())
+			})
+		})
+
+		When("an item is purged", func() {
+			BeforeEach(func() {
+				registerPermissions(env.Permissions, "25b69780-5f39-43be-a7ac-a9b9e9fe4230", &provider.ResourcePermissions{
+					CreateContainer:    true,
+					Delete:             true,
+					ListContainer:      true,
+					ListRecycle:        true,
+					PurgeRecycle:       true,
+					RestoreRecycleItem: true,
+					Stat:               true,
+				})
+				env.Blobstore.On("Delete", mock.Anything).Return(nil)
+			})
+
+			AfterEach(func() {
+				env.Cleanup()
+			})
+
+			It("names the purged item for the ItemPurged event, and names none when the trash is emptied", func() {
+				root := &provider.Reference{ResourceId: env.SpaceRootRes}
+				folder, err := env.CreateTestDir("/purgeme", root)
+				Expect(err).ToNot(HaveOccurred())
+				inner, err := env.CreateTestFile("inner.txt", "inner-blob", folder.ID, folder.SpaceID, 1)
+				Expect(err).ToNot(HaveOccurred())
+				_, err = env.CreateTestFile("keep.txt", "keep-blob", folder.ID, folder.SpaceID, 1)
+				Expect(err).ToNot(HaveOccurred())
+				other, err := env.CreateTestDir("/other", root)
+				Expect(err).ToNot(HaveOccurred())
+				for _, p := range []string{"/purgeme", "/other"} {
+					_, err = env.Fs.Delete(env.Ctx, &provider.Reference{ResourceId: env.SpaceRootRes, Path: p})
+					Expect(err).ToNot(HaveOccurred())
+				}
+				items, err := env.Fs.ListRecycle(env.Ctx, root, "", "")
+				Expect(err).ToNot(HaveOccurred())
+				keyOf := map[string]string{}
+				for _, it := range items {
+					keyOf[it.Ref.GetPath()] = it.Key
+				}
+
+				// A file inside a trashed folder: the file is named, without the trash suffix.
+				ctx := storagespace.ContextRegisterPurgeResultSlot(env.Ctx)
+				Expect(env.Fs.PurgeRecycleItem(ctx, root, keyOf["/purgeme"], "/inner.txt")).To(Succeed())
+				got := storagespace.ContextGetPurgeResult(ctx)
+				Expect(got).ToNot(BeNil())
+				Expect(got.ResourceId.GetSpaceId()).To(Equal(inner.SpaceID))
+				Expect(got.ResourceId.GetOpaqueId()).To(Equal(inner.ID))
+
+				// The trashed folder itself.
+				ctx = storagespace.ContextRegisterPurgeResultSlot(env.Ctx)
+				Expect(env.Fs.PurgeRecycleItem(ctx, root, keyOf["/purgeme"], "")).To(Succeed())
+				Expect(storagespace.ContextGetPurgeResult(ctx).ResourceId.GetOpaqueId()).To(Equal(folder.ID))
+
+				// Emptying the trash purges /other too, but names no single item.
+				ctx = storagespace.ContextRegisterPurgeResultSlot(env.Ctx)
+				Expect(env.Fs.EmptyRecycle(ctx, root)).To(Succeed())
+				Expect(storagespace.ContextGetPurgeResult(ctx)).To(BeNil())
+				_, err = os.Stat(other.InternalPath())
+				Expect(os.IsNotExist(err)).To(BeTrue())
+			})
+
+			It("names nothing when the purge fails", func() {
+				root := &provider.Reference{ResourceId: env.SpaceRootRes}
+				ctx := storagespace.ContextRegisterPurgeResultSlot(env.Ctx)
+				Expect(env.Fs.PurgeRecycleItem(ctx, root, "no-such-key", "")).ToNot(Succeed())
+				Expect(storagespace.ContextGetPurgeResult(ctx)).To(BeNil())
 			})
 		})
 	})

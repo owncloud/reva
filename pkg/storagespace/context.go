@@ -32,6 +32,7 @@ const (
 	moveResultSlotKey
 	deleteResultSlotKey
 	deleteStorageSpaceResultSlotKey
+	purgeResultSlotKey
 )
 
 // --- space owner ---
@@ -166,6 +167,40 @@ func ContextSetDeleteStorageSpaceResult(ctx context.Context, r *storage.DeleteSt
 // the storage driver, or nil if none was set.
 func ContextGetDeleteStorageSpaceResult(ctx context.Context) *storage.DeleteStorageSpaceResult {
 	if slot, ok := ctx.Value(deleteStorageSpaceResultSlotKey).(*deleteStorageSpaceResultSlot); ok {
+		return slot.result
+	}
+	return nil
+}
+
+// --- purge result ---
+
+type purgeResultSlot struct {
+	result *storage.PurgeResult
+}
+
+// ContextRegisterPurgeResultSlot installs an empty slot in ctx so that the
+// storage driver can name a purged recycle item via ContextSetPurgeResult and
+// the events middleware can read it via ContextGetPurgeResult after the handler
+// returns. Subsequent registrations are no-ops; the first registration wins.
+func ContextRegisterPurgeResultSlot(ctx context.Context) context.Context {
+	if ctx.Value(purgeResultSlotKey) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, purgeResultSlotKey, &purgeResultSlot{})
+}
+
+// ContextSetPurgeResult writes r into the slot. Subsequent writes overwrite
+// the previous value; nil clears it. Does nothing if no slot was registered.
+func ContextSetPurgeResult(ctx context.Context, r *storage.PurgeResult) {
+	if slot, ok := ctx.Value(purgeResultSlotKey).(*purgeResultSlot); ok {
+		slot.result = r
+	}
+}
+
+// ContextGetPurgeResult returns the purge result written by the storage
+// driver, or nil if none was set.
+func ContextGetPurgeResult(ctx context.Context) *storage.PurgeResult {
+	if slot, ok := ctx.Value(purgeResultSlotKey).(*purgeResultSlot); ok {
 		return slot.result
 	}
 	return nil
